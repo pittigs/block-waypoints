@@ -1,0 +1,463 @@
+//! Block Waypoints: waypoints made of one or many blocks, highlighted in the world, with labels,
+//! icons and folders. Everything stays on the client. `rules.rs` holds the rules, `ui.rs` the
+//! screen; the hooks here only connect them to the game.
+mod rules;
+mod ui;
+
+use mod_api::*;
+use rules::*;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use ui::{Ui, distance};
+
+const ID: &str = "block_waypoints";
+const LAYER: &str = "block_waypoints:labels";
+/// Highlights past this many blocks are not drawn; the label still is.
+const HIGHLIGHT_RANGE: f64 = 256.0;
+/// Of the frame's 4096 lines and quads, which every mod shares.
+const DRAW_BUDGET: usize = 1500;
+const UNDO: usize = 20;
+const TOAST_MS: u64 = 2500;
+
+struct Paint {
+    id: u32,
+    erase: bool,
+    last: Pos,
+}
+
+/// An item the icon list offers.
+pub struct Item {
+    pub key: ItemKey,
+    pub id: String,
+    pub name: String,
+}
+
+pub struct Session {
+    identity: String,
+    store: Store,
+    /// The file could not be read, so it must not be written over.
+    locked: bool,
+    dirty: bool,
+    undo: Vec<Store>,
+    ui: Option<Ui>,
+    paint: Option<Paint>,
+    held: bool,
+    items: Vec<Item>,
+    shapes: HashMap<u32, (Vec<Pos>, Shape)>,
+    toast: Option<(String, u64)>,
+}
+
+impl Session {
+    /// Keeps the store as it is for Undo; the caller changes it next.
+    fn remember(&mut self) {
+        if self.undo.len() >= UNDO {
+            self.undo.remove(0);
+        }
+        self.undo.push(self.store.clone());
+        self.dirty = true;
+    }
+}
+
+static STATE: Mutex<Option<Session>> = Mutex::new(None);
+
+/// The mod's text `key` in the player's language.
+pub fn tr(host: &dyn ClientHost, key: &str) -> String {
+    mod_api::prelude::ConfigClientHost::translate(host, &format!("{ID}.{key}")).unwrap_or_else(|| key.replace('_', " "))
+}
+/// The game's own name of an item or block, in the player's language.
+fn game_name(host: &dyn ClientHost, kinds: &[&str], id: &str) -> String {
+    let path = id.replace(':', ".");
+    kinds
+        .iter()
+        .find_map(|kind| mod_api::prelude::ConfigClientHost::translate(host, &format!("{kind}.{path}")))
+        .unwrap_or_else(|| id.rsplit(':').next().unwrap_or_default().replace('_', " "))
+}
+pub fn player_at(host: &dyn ClientHost) -> Option<(String, [f64; 3])> {
+    let player = host.local_player()?;
+    let at = player.entity().position(host)?;
+    at.iter().all(|v| v.is_finite()).then_some(())?;
+    Some((player.dimension(host)?.to_string(), at))
+}
+pub fn player_block(host: &dyn ClientHost) -> Option<(String, Pos)> {
+    let (dim, at) = player_at(host)?;
+    Some((dim, at.map(|v| v.floor() as i32)))
+}
+fn world_identity(host: &dyn ClientHost) -> Option<String> {
+    let server = host.client_session().client_server()?;
+    if server.integrated_local {
+        Some(format!("local:{}", server.save_folder.or(server.name)?))
+    } else {
+        Some(format!("server:{}", server.address?.to_lowercase()))
+    }
+}
+
+fn open_session(host: &dyn ClientHost, identity: String) -> Session {
+    let (mut store, mut locked, mut toast) = (Store::default(), false, None);
+    if let Ok(path) = ConfigPath::new(&file_name(&identity)) {
+        match host.data_files().read(&path) {
+            Ok(bytes) => {
+                let loaded = std::str::from_utf8(&bytes).ok().and_then(Store::load);
+                let clean = matches!(loaded, Some((_, 0)));
+                // The last good file is kept beside it, or the damaged one before it is replaced.
+                let copy = format!("{}.{}", path.as_str(), if clean { "bak" } else { "damaged" });
+                let copied = ConfigPath::new(&copy)
+                    .is_ok_and(|copy| host.data_files().write(&copy, &bytes).is_ok());
+                if !clean {
+                    locked = !copied;
+                    toast = Some((tr(host, "damaged"), host.millis() + 4 * TOAST_MS));
+                }
+                store = loaded.map(|(store, _)| store).unwrap_or_default();
+            }
+            Err(ConfigFileError::NotFound) => {}
+            Err(_) => {
+                locked = true;
+                toast = Some((tr(host, "unreadable"), host.millis() + 4 * TOAST_MS));
+            }
+        }
+    }
+    let items = host
+        .item_keys()
+        .into_iter()
+        .map(|key| (key, key.id(host).to_string()))
+        .filter(|(_, id)| id != "minecraft:air")
+        .map(|(key, id)| Item { key, name: game_name(host, &["item", "block"], &id), id })
+        .collect();
+    Session {
+        identity, store, locked, dirty: false, undo: Vec::new(), ui: None, paint: None, held: false,
+        items, shapes: HashMap::new(), toast,
+    }
+}
+
+fn save(host: &dyn ClientHost, s: &mut Session) {
+    if !std::mem::take(&mut s.dirty) || s.locked {
+        return;
+    }
+    let done = ConfigPath::new(&file_name(&s.identity))
+        .is_ok_and(|path| host.data_files().write(&path, s.store.save().as_bytes()).is_ok());
+    if !done {
+        s.toast = Some((tr(host, "not_saved"), host.millis() + 4 * TOAST_MS));
+    }
+}
+
+/// The block looked at: its place, its item and its name.
+fn target(host: &dyn ClientHost) -> Option<(Pos, String, String)> {
+    let reach = host.setting_f64("reach").unwrap_or(64.0) as f32;
+    let hit = host.raycast(reach)?;
+    let id = hit.block.id(host).to_string();
+    let item = host.block_item(hit.block).map(|key| key.id(host).to_string());
+    let item = item.filter(|id| id != "minecraft:air").unwrap_or_default();
+    let name = game_name(host, &["block"], &id);
+    Some(([hit.block_x, hit.block_y, hit.block_z], item, name))
+}
+
+/// The create key went down: a new waypoint on the block looked at, or that block out of the
+/// waypoint that has it, or with no block in reach a waypoint where the player stands.
+fn press(host: &dyn ClientHost, s: &mut Session) {
+    let Some((dim, feet)) = player_block(host) else { return };
+    let found = target(host);
+    if let Some((pos, ..)) = &found
+        && let Some(id) = s.store.at(&dim, *pos)
+    {
+        s.remember();
+        s.store.erase(id, *pos);
+        s.paint = Some(Paint { id, erase: true, last: *pos });
+        s.toast = Some((tr(host, "removed"), host.millis() + TOAST_MS));
+        return;
+    }
+    let on_block = found.is_some();
+    let (pos, icon, name) =
+        found.unwrap_or_else(|| (feet, "minecraft:compass".into(), tr(host, "new_waypoint")));
+    let name = s.store.free_name(&clean_name(&name));
+    let before = s.store.clone();
+    let added = s.store.add(Waypoint {
+        id: 0, name: name.clone(), dim, blocks: vec![pos], color: before.next_color(), icon,
+        hidden: false, folder: None, death: false,
+    });
+    let text = match added {
+        Some(id) => {
+            let after = std::mem::replace(&mut s.store, before);
+            s.remember();
+            s.store = after;
+            if on_block {
+                s.paint = Some(Paint { id, erase: false, last: pos });
+            }
+            format!("+ {name}")
+        }
+        None => tr(host, "error_full"),
+    };
+    s.toast = Some((text, host.millis() + TOAST_MS));
+}
+
+/// The key is still held: the blocks the crosshair passes join the group, or leave it.
+fn paint(host: &dyn ClientHost, s: &mut Session) {
+    let Some(p) = &mut s.paint else { return };
+    let Some((pos, ..)) = target(host) else { return };
+    if pos == p.last {
+        return;
+    }
+    p.last = pos;
+    let Some((dim, _)) = player_block(host) else { return };
+    let same_dim = s.store.waypoint(p.id).is_some_and(|w| w.dim == dim);
+    let owner = s.store.at(&dim, pos);
+    if same_dim && p.erase && owner == Some(p.id) {
+        s.dirty |= s.store.erase(p.id, pos);
+    } else if same_dim && !p.erase && owner.is_none() && s.store.paint(p.id, pos) {
+        s.dirty = true;
+        let blocks = s.store.waypoint(p.id).map_or(0, |w| w.blocks.len());
+        let text = tr(host, "blocks").replace("%s", &blocks.to_string());
+        s.toast = Some((text, host.millis() + TOAST_MS));
+    }
+}
+
+#[derive(Default)]
+struct Mod;
+
+#[mod_api::horizon_mod]
+impl Hooks for Mod {
+    fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+        for (id, key) in [("create", "key.keyboard.h"), ("list", "key.keyboard.j"), ("toggle", "key.keyboard.unknown")] {
+            r.register_key_mapping(
+                KeyRegistration::new(id, key)
+                    .label(&format!("{ID}.key.{id}"))
+                    .context(KeyConflictContext::InGame),
+            );
+        }
+        let label = |key: &str| format!("{ID}.setting.{key}");
+        for (key, on) in [("show", true), ("walls", true), ("names", true), ("distance", true), ("deaths", true)] {
+            let _ = r.register_setting(SettingSpec::toggle(key, label(key), on));
+        }
+        for (key, min, max, step, default) in [
+            ("fill", 0.0, 100.0, 5.0, 25.0),
+            ("outline", 0.0, 6.0, 0.5, 2.0),
+            ("size", 0.5, 2.0, 0.1, 1.0),
+            ("range", 0.0, 10000.0, 100.0, 0.0),
+            ("reach", 5.0, 128.0, 1.0, 64.0),
+        ] {
+            let _ = r.register_setting(SettingSpec::range(key, label(key), min, max, step, default));
+        }
+    }
+
+    fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
+        let create = host.consume_click(ID, "create");
+        let list = host.consume_click(ID, "list");
+        let toggle = host.consume_click(ID, "toggle");
+        while host.consume_click(ID, "create") {}
+        let identity = host.local_player().and_then(|_| world_identity(host));
+        let own_screen = host.mod_screen() == Some(ID);
+        let (mut open, mut close) = (false, false);
+        if toggle {
+            let on = host.setting_bool("show").unwrap_or(true);
+            host.set_setting(ID, "show", if on { "false" } else { "true" });
+        }
+        if let Ok(mut state) = STATE.lock() {
+            if state.as_ref().map(|s| &s.identity) != identity.as_ref() {
+                if let Some(s) = state.as_mut() {
+                    save(host, s);
+                }
+                *state = identity.map(|identity| open_session(host, identity));
+            }
+            let Some(s) = state.as_mut() else { return };
+
+            let dead_at = host.local_player().and_then(|p| p.last_death_location(host));
+            if let Some(at) = dead_at {
+                let (p, dim) = (at.pos(), at.dimension().to_string());
+                let make = host.setting_bool("deaths").unwrap_or(true);
+                let before = s.store.last_death.clone();
+                s.store.record_death(&dim, [p.x, p.y, p.z], &tr(host, "death"), make);
+                s.dirty |= s.store.last_death != before;
+            }
+
+            // A held key also clicks through its auto-repeat, so a press is the first of them.
+            let down = host.is_down(ID, "create");
+            if create && !s.held {
+                press(host, s);
+            } else if down {
+                paint(host, s);
+            }
+            s.held = down;
+            if !down {
+                s.paint = None;
+                save(host, s);
+            }
+
+            if own_screen {
+                if s.ui.as_ref().is_none_or(|ui| ui.close) {
+                    s.ui = None;
+                    close = true;
+                }
+            } else {
+                s.ui = None;
+                if list {
+                    s.ui = Some(Ui::list());
+                    open = true;
+                }
+            }
+        }
+        // Outside the lock: a screen change fires hooks.
+        if close {
+            host.mod_screen_close(ID);
+        }
+        if open {
+            host.mod_screen_open(ID);
+        }
+    }
+
+    fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
+        if !host.setting_bool("show").unwrap_or(true) {
+            return;
+        }
+        let Ok(mut state) = STATE.lock() else { return };
+        let Some(s) = state.as_mut() else { return };
+        if s.store.waypoints.is_empty() {
+            return;
+        }
+        let Some((dim, _)) = player_at(host) else { return };
+        let alpha = (host.setting_f64("fill").unwrap_or(25.0).clamp(0.0, 100.0) * 2.55) as u32;
+        let width = host.setting_f64("outline").unwrap_or(2.0) as f32;
+        let depth = if host.setting_bool("walls").unwrap_or(true) {
+            WorldDepth::ThroughWalls
+        } else {
+            WorldDepth::Tested
+        };
+        let camera = event.view.camera;
+        // Drawn a hair nearer than the block itself, so the two surfaces don't flicker.
+        let near = |p: Pos| std::array::from_fn(|a| camera[a] + (p[a] as f64 - camera[a]) * 0.998);
+        let store = &s.store;
+        let mut shown: Vec<(f64, &Waypoint)> = store
+            .waypoints
+            .iter()
+            .filter(|w| w.dim == dim && store.visible(w))
+            .map(|w| (distance(w.anchor(), camera), w))
+            .filter(|(d, _)| *d < HIGHLIGHT_RANGE)
+            .collect();
+        shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+        s.shapes.retain(|id, _| store.waypoint(*id).is_some());
+        let (mut lines, mut quads) = (Vec::new(), Vec::new());
+        for (_, w) in shown {
+            let entry = s.shapes.entry(w.id).or_default();
+            if entry.0 != w.blocks {
+                *entry = (w.blocks.clone(), shape(&w.blocks));
+            }
+            let shape = &entry.1;
+            if lines.len() + shape.lines.len() > DRAW_BUDGET || quads.len() + shape.quads.len() > DRAW_BUDGET {
+                break;
+            }
+            if width > 0.0 {
+                let color = 0xFF000000 | w.color;
+                lines.extend(shape.lines.iter().map(|[a, b]| WorldLine::new(near(*a), near(*b), color, width, depth)));
+            }
+            if alpha > 0 {
+                let color = alpha << 24 | w.color;
+                quads.extend(shape.quads.iter().map(|q| WorldQuad::new(q.map(near), color, depth)));
+            }
+        }
+        // A frame other mods filled refuses the batch; the labels still show the way.
+        let _ = event.draw.quads(&quads);
+        let _ = event.draw.lines(&lines);
+    }
+
+    fn register_gui_layers(&self, _: &RegistrationContext, event: &mut RegisterGuiLayersEvent<'_>) {
+        event.layers.push(GuiLayer { id: LAYER.into(), placement: GuiLayerPlacement::BelowAll });
+    }
+
+    fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_>) {
+        if event.layer != LAYER {
+            return;
+        }
+        let Ok(state) = STATE.lock() else { return };
+        let Some(s) = state.as_ref() else { return };
+        let draw = &mut *event.draw;
+        let [w, h] = draw.size();
+        if let Some((text, until)) = &s.toast
+            && host.millis() < *until
+        {
+            let width = draw.text_width(text);
+            draw.text(text, [(w - width) / 2.0, h - 72.0], 0xFFFFFFFF, true);
+        }
+        if !host.setting_bool("show").unwrap_or(true) || s.store.waypoints.is_empty() {
+            return;
+        }
+        let Some((dim, at)) = player_at(host) else { return };
+        let names = host.setting_bool("names").unwrap_or(true);
+        let far = host.setting_bool("distance").unwrap_or(true);
+        let range = host.setting_f64("range").unwrap_or(0.0);
+        let size = host.setting_f64("size").unwrap_or(1.0).clamp(0.5, 2.0) as f32;
+        let mut shown: Vec<(f64, &Waypoint)> = s
+            .store
+            .waypoints
+            .iter()
+            .filter(|w| w.dim == dim && s.store.visible(w))
+            .map(|w| (distance(w.anchor(), at), w))
+            .filter(|(d, _)| range <= 0.0 || *d <= range)
+            .collect();
+        shown.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (d, p) in shown {
+            let Some([nx, ny, _]) = host.project(p.anchor()) else { continue };
+            if nx.abs() > 1.1 || ny.abs() > 1.1 {
+                continue;
+            }
+            let (x, y) = ((nx + 1.0) / 2.0 * w, (1.0 - ny) / 2.0 * h);
+            let side = 14.0 * size;
+            ui::icon(host, draw, &p.icon, p.color, [x - side / 2.0, y - side / 2.0], side);
+            let mut top = y + side / 2.0 + 2.0;
+            let mut line = |draw: &mut dyn DrawContext, text: &str, color: u32, scale: f32| {
+                let width = draw.text_width(text) * scale;
+                draw.fill([x - width / 2.0 - 2.0, top - 1.0, width + 4.0, 9.0 * scale + 1.0], 0x60000000);
+                draw.text_scaled(text, [x - width / 2.0, top], color, true, scale);
+                top += 9.0 * scale + 1.0;
+            };
+            if names {
+                line(draw, &p.name, 0xFF000000 | p.color, size);
+            }
+            if far {
+                line(draw, &distance_text(d), 0xFFFFFFFF, size * 0.8);
+            }
+        }
+    }
+
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        if host.mod_screen() != Some(ID) {
+            return;
+        }
+        if let Ok(mut state) = STATE.lock()
+            && let Some(s) = state.as_mut()
+        {
+            Ui::draw(s, host, event.draw, event.screen.mouse);
+        }
+    }
+
+    fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
+        on_screen(host, |s| Ui::click(s, host, event.screen.mouse, event.button, event.modifiers))
+    }
+    fn screen_mouse_button_released_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonReleasedPreEvent<'_>) -> Flow {
+        on_screen(host, |s| s.ui.iter_mut().for_each(|ui| ui.released(event.button)))
+    }
+    fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
+        on_screen(host, |s| s.ui.iter_mut().for_each(|ui| ui.dragged(host, event.screen.mouse, event.button)))
+    }
+    fn screen_mouse_scrolled_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
+        on_screen(host, |s| s.ui.iter_mut().for_each(|ui| ui.wheel(event.scroll[1] as f32)))
+    }
+    fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
+        on_screen(host, |s| s.ui.iter_mut().for_each(|ui| ui.typed(host, event.c)))
+    }
+    fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
+        let mut used = false;
+        let flow = on_screen(host, |s| used = Ui::key(s, host, event.key, event.modifiers));
+        // Escape on the list is the game's own close.
+        if used { flow } else { Flow::Continue }
+    }
+}
+
+/// Runs `act` when the mod's own screen is open, and keeps the input from the game then.
+fn on_screen(host: &dyn ClientHost, act: impl FnOnce(&mut Session)) -> Flow {
+    if host.mod_screen() != Some(ID) {
+        return Flow::Continue;
+    }
+    if let Ok(mut state) = STATE.lock()
+        && let Some(s) = state.as_mut()
+    {
+        act(s);
+    }
+    Flow::Cancel
+}

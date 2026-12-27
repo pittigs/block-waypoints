@@ -1,0 +1,13 @@
+id = "block_waypoints"
+name = "Block Waypoints"
+version = "0.1.0"
+description = "Waypoints of one or many blocks, highlighted in the world, with labels, icons, folders and death points."
+authors = ["pittigs"]
+license = "MIT"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[wasm]
+sha512 = "454a3f49efb68e770beb203c0ffdb6acd7e51932b91786333ef81dd925107bb4f64870b4d76b26555c4d404e0eb2f9db8799439ad2eff8302cf63b8ffe75bf23"
+toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
