@@ -318,7 +318,8 @@ impl Hooks for Mod {
                 }
                 close = s.ui.is_none() && s.screen.is_none();
             } else {
-                (s.ui, s.screen) = (None, None);
+                s.ui = None;
+                atlas::leave_screen(s, host);
                 if list {
                     s.ui = Some(Ui::list());
                 } else if map {

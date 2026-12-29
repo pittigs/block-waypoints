@@ -7,6 +7,37 @@ const CELLS: usize = SIDE * SIDE;
 const HEADER: &[u8; 4] = b"BWM1";
 /// Water's map colour id, shaded by depth instead of slope.
 pub const WATER: u8 = 12;
+/// Lava's colour.
+pub const LAVA: u8 = 4;
+/// Black, for solid rock beside a cavern.
+pub const ROCK: u8 = 29;
+/// Blocks a layer of a roofed dimension is high.
+pub const LAYER: i32 = 16;
+/// How far past a layer's end a player may be before the next one takes over, so that a step up
+/// and down at the border does not change it each time.
+const SLACK: i32 = 3;
+
+/// The layer for feet at `y`, coming from layer `now`.
+pub fn layer_of(y: i32, now: Option<i32>) -> i32 {
+    match now {
+        Some(k) if y >= k * LAYER - SLACK && y < (k + 1) * LAYER + SLACK => k,
+        _ => y.div_euclid(LAYER),
+    }
+}
+/// What a column shows in a layer from `bottom` to `top`: the floor under its topmost open place,
+/// however deep that lies, and None for solid rock. `open` tells whether there is no block at a y.
+pub fn floor_below(open: impl Fn(i32) -> bool, bottom: i32, top: i32, lowest: i32) -> Option<i32> {
+    let gap = (bottom..=top).rev().find(|y| open(*y))?;
+    (lowest..gap).rev().find(|y| !open(*y))
+}
+/// The same place in the other dimension, where portals join them: the Nether is eight times smaller.
+pub fn through_portal(from: &str, to: &str, at: [f64; 2]) -> Option<[f64; 2]> {
+    match (from, to) {
+        ("minecraft:overworld", "minecraft:the_nether") => Some(at.map(|v| v / 8.0)),
+        ("minecraft:the_nether", "minecraft:overworld") => Some(at.map(|v| v * 8.0)),
+        _ => None,
+    }
+}
 
 pub fn region_of(x: i32, z: i32) -> [i32; 2] {
     [x.div_euclid(SIDE as i32), z.div_euclid(SIDE as i32)]
@@ -54,6 +85,10 @@ impl Region {
         self.colors[cell] = color;
         self.heights[cell] = height;
         changed
+    }
+    /// The height of a floor, None for rock.
+    pub fn floor(&self, cell: usize) -> Option<i32> {
+        self.height(cell).filter(|_| self.colors[cell] >> 2 != ROCK)
     }
     pub fn height(&self, cell: usize) -> Option<i32> {
         (self.colors[cell] != 0).then(|| self.heights[cell] as i32)
@@ -300,6 +335,31 @@ mod tests {
         assert_eq!(view.to_edge([120.0, 40.0], [10.0, 20.0]), [120.0, 40.0]);
         assert_eq!(view.to_edge([1000.0, 50.0], [10.0, 20.0]), [190.0, 50.0]);
         assert_eq!(view.to_edge([100.0, -250.0], [10.0, 20.0]), [100.0, 20.0]);
+    }
+    #[test]
+    fn layers_follow_the_player_without_flicker() {
+        assert_eq!(layer_of(33, None), 2);
+        assert_eq!(layer_of(31, Some(2)), 2);
+        assert_eq!(layer_of(28, Some(2)), 1);
+        assert_eq!(layer_of(50, Some(2)), 2);
+        assert_eq!(layer_of(51, Some(2)), 3);
+        assert_eq!(layer_of(-1, None), -1);
+    }
+    #[test]
+    fn a_column_shows_the_floor_of_its_cavern() {
+        // Rock but for 20..=40 and 60..=70.
+        let open = |y: i32| (20..=40).contains(&y) || (60..=70).contains(&y);
+        assert_eq!(floor_below(open, 32, 47, 0), Some(19));
+        assert_eq!(floor_below(open, 48, 63, 0), Some(59));
+        assert_eq!(floor_below(open, 0, 15, 0), None);
+        assert_eq!(floor_below(|_| true, 0, 15, 0), None);
+    }
+    #[test]
+    fn portals_join_places() {
+        let (o, n) = ("minecraft:overworld", "minecraft:the_nether");
+        assert_eq!(through_portal(o, n, [80.0, -160.0]), Some([10.0, -20.0]));
+        assert_eq!(through_portal(n, o, [10.0, -20.0]), Some([80.0, -160.0]));
+        assert_eq!(through_portal(o, "minecraft:the_end", [1.0, 1.0]), None);
     }
     #[test]
     fn a_file_made_in_steps_is_the_same() {
