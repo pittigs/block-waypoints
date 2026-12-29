@@ -2,6 +2,20 @@
 
 Waypoints made of blocks, and a map that remembers where you were, for [Horizon](https://github.com/horizon-rust/horizon). A client-side wasm mod.
 
+![Waypoints in the world, with the corner map](docs/world.png)
+
+| World map | Waypoint list |
+| --- | --- |
+| ![World map](docs/map.png) | ![Waypoint list](docs/list.png) |
+
+## Install
+
+1. Download `block_waypoints.hmod` from the [latest release](https://github.com/pittigs/block-waypoints/releases/latest).
+2. Put it into the `horizon-mods` folder of your game folder (on Linux `~/.local/share/horizon/horizon-mods`).
+3. If the mod is not on after a restart, add the line `mod.block_waypoints:true` to `horizon-mods.txt` beside that folder.
+
+## Use
+
 - **H**: make a waypoint of the block you look at. Hold and sweep to paint several blocks into one waypoint. Press it on a waypoint's block to take that block out again. With no block in reach, the waypoint is made at your feet.
 - **J**: the list, with search, folders, colours, icons, hide, delete and undo.
 - **M**: the world map. Drag to move, wheel to zoom, right click for a new waypoint, click a waypoint to edit it.
