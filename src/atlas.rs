@@ -1,6 +1,6 @@
 //! The saved map in the game: it records the terrain the client holds, keeps it in files, and
 //! draws the map screen and the markers of the corner map.
-use crate::map::{self, Region, SIDE, View};
+use crate::map::{self, Encoder, Region, SIDE, View};
 use crate::rules::*;
 use crate::ui::{Ui, icon};
 use crate::{ID, Session, TOAST_MS, player_at, tr};
@@ -18,8 +18,12 @@ const CHUNKS_A_TICK: usize = 4;
 const PICTURES_A_TICK: usize = 2;
 /// A chunk that keeps changing is read again this many ticks later.
 const AGAIN: u64 = 40;
-/// Writing takes a few milliseconds; leaving the world writes too, so only a crash loses this much.
 const SAVE_EVERY: u64 = 1200;
+/// Horizon waits for the disk on every write, which can cost a frame. So a file waits this long for
+/// a screen to be open, where that goes unseen. Leaving the world writes too: only a crash loses it.
+const PATIENCE: u64 = 4800;
+/// Columns of a region prepared for its file in one tick.
+const COLUMNS_A_TICK: usize = 16_384;
 /// Markers the game draws on the corner map.
 pub const CORNER_MARKERS: usize = 64;
 
@@ -31,6 +35,14 @@ struct Loaded {
     locked: bool,
     /// Chunks of the region whose picture is out of date.
     changed: HashSet<[u8; 2]>,
+}
+
+/// A region on its way to its file.
+struct Writing {
+    at: [i32; 2],
+    encoder: Encoder,
+    /// The file, once it is prepared.
+    bytes: Option<Vec<u8>>,
 }
 
 /// One dimension's map.
@@ -50,6 +62,8 @@ pub struct Atlas {
     due: HashMap<[i32; 2], u64>,
     read: HashMap<[i32; 2], u64>,
     saving: Vec<[i32; 2]>,
+    saving_since: u64,
+    writing: Option<Writing>,
     tick: u64,
     count: usize,
     bytes: u64,
@@ -249,14 +263,52 @@ impl Atlas {
             return false;
         }
         entry.unsaved = false;
+        self.written(at, bytes.len());
+        true
+    }
+    fn written(&mut self, at: [i32; 2], bytes: usize) {
         if self.files.insert(at) {
             self.count += 1;
-            self.bytes += bytes.len() as u64;
+            self.bytes += bytes as u64;
         }
-        true
+    }
+    /// Saves the waiting regions bit by bit, one after the other; false when one could not be written.
+    fn save_some(&mut self, host: &dyn ClientHost) -> bool {
+        let Some(writing) = &mut self.writing else {
+            let Some(at) = self.saving.pop() else { return true };
+            if let Some(entry) = self.loaded.get_mut(&at).filter(|l| l.unsaved && !l.locked)
+                && let Some(region) = &entry.region
+            {
+                self.writing = Some(Writing { at, encoder: Encoder::new(region), bytes: None });
+                // What changes from here on is saved the next time.
+                entry.unsaved = false;
+            }
+            return true;
+        };
+        if writing.bytes.is_none() {
+            writing.bytes = writing.encoder.step(COLUMNS_A_TICK);
+            return true;
+        }
+        if self.tick - self.saving_since < PATIENCE && host.current_screen().is_none() {
+            return true;
+        }
+        let Some(Writing { at, bytes: Some(bytes), .. }) = self.writing.take() else { return true };
+        if self.path(at).is_some_and(|path| host.data_files().write(&path, &bytes).is_ok()) {
+            self.written(at, bytes.len());
+            return true;
+        }
+        if let Some(entry) = self.loaded.get_mut(&at) {
+            entry.unsaved = true;
+        }
+        false
     }
     /// Writes everything; before the world or the dimension is left.
     pub fn save_all(&mut self, host: &dyn ClientHost) {
+        if let Some(Writing { at, .. }) = self.writing.take()
+            && let Some(entry) = self.loaded.get_mut(&at)
+        {
+            entry.unsaved = true;
+        }
         let all: Vec<[i32; 2]> = self.loaded.keys().copied().collect();
         for at in all {
             self.save(host, at);
@@ -312,7 +364,8 @@ impl Atlas {
         }
         let mid = near.map(|v| v / SIDE as f64 - 0.5);
         let far = |r: &[i32; 2]| (r[0] as f64 - mid[0]).powi(2) + (r[1] as f64 - mid[1]).powi(2);
-        let spare = self.loaded.iter().filter(|(_, l)| !l.unsaved).map(|(at, _)| *at);
+        let writing = self.writing.as_ref().map(|w| w.at);
+        let spare = self.loaded.iter().filter(|(at, l)| !l.unsaved && writing != Some(**at)).map(|(at, _)| *at);
         if let Some(at) = spare.max_by(|a, b| far(a).total_cmp(&far(b))) {
             self.loaded.remove(&at);
         }
@@ -338,13 +391,11 @@ pub fn tick(s: &mut Session, host: &mut dyn ClientHost) {
             s.toast = Some((tr(host, "map_full"), host.millis() + 4 * TOAST_MS));
         }
     }
-    if atlas.tick.is_multiple_of(SAVE_EVERY) {
+    if atlas.tick.is_multiple_of(SAVE_EVERY) && atlas.saving.is_empty() && atlas.writing.is_none() {
+        atlas.saving_since = atlas.tick;
         atlas.saving = atlas.loaded.iter().filter(|(_, l)| l.unsaved).map(|(at, _)| *at).collect();
     }
-    if let Some(at) = atlas.saving.pop()
-        && !atlas.save(host, at)
-        && !atlas.stopped
-    {
+    if !atlas.save_some(host) && !atlas.stopped {
         atlas.stopped = true;
         s.toast = Some((tr(host, "not_saved"), host.millis() + 4 * TOAST_MS));
     }
