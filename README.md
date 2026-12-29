@@ -6,7 +6,7 @@ Waypoints made of blocks, and a map that remembers where you were, for [Horizon]
 - **J**: the list, with search, folders, colours, icons, hide, delete and undo.
 - **M**: the world map. Drag to move, wheel to zoom, right click for a new waypoint, click a waypoint to edit it.
 - Corner map: off at first. Turn it on with the button on the world map; corner, size, zoom, shape, turning and names are in the settings.
-- Other players show on both maps: with their head on the world map, as a named dot on the corner map. Players near you are exact; farther ones come from the server's locator bar, and `~` marks those of whom it tells only the chunk or the direction. Can be turned off in the settings.
+- Other players can show on both maps (off at first, turn it on in the settings): with their head on the world map, as a named dot on the corner map. Players near you are exact; farther ones come from the server's locator bar, and `~` marks those of whom it tells only the chunk or the direction.
 - Show/hide everything: a key without a default; set it in the mod's settings.
 - After you respawn, a waypoint marks where you died.
 
@@ -25,7 +25,7 @@ Not included: online sharing, importing wWaypoints files.
 - The map stops growing at 3500 files or 900 MiB over all worlds, so waypoints can always be saved. Delete a world's folder in `map` to make room.
 - A new world with the same folder name as a deleted one starts with the old one's map and waypoints.
 - A sneaking player near you still shows; the game does not tell a mod that they sneak.
-- Players a server does not send do not show: invisible ones, spectators, and far ones when its `locator_bar` rule is off. Some servers forbid maps that show players; turn the setting off there.
+- Players a server does not send do not show: invisible ones, spectators, and far ones when its `locator_bar` rule is off. **Multiplayer:** some servers forbid maps, waypoints or showing players. Check the rules of a server first.
 - Labels of waypoints that lie behind each other overlap.
 - Built for Horizon `0342a42` (nightly 2026-12-25, Minecraft 26.4.1). After a Horizon update it may need a rebuild.
 

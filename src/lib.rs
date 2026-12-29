@@ -258,7 +258,7 @@ impl Hooks for Mod {
         for key in ["corner", "corner_round", "corner_turn", "corner_names"] {
             let _ = r.register_setting(SettingSpec::toggle(key, label(key), false));
         }
-        let _ = r.register_setting(SettingSpec::toggle("players", label("players"), true));
+        let _ = r.register_setting(SettingSpec::toggle("players", label("players"), false));
         let corners = ["top_right", "top_left", "bottom_right", "bottom_left"].map(&label);
         let _ = r.register_setting(SettingSpec::choice("corner_at", label("corner_at"), corners, 0));
         let _ = r.register_setting(SettingSpec::range("corner_size", label("corner_size"), 48.0, 192.0, 8.0, 96.0));

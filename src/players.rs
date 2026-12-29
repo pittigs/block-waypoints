@@ -121,7 +121,7 @@ fn read(host: &dyn ClientHost) -> Option<Vec<Other>> {
 /// The players to show now, the nearest last.
 fn now<'a>(s: &'a mut Session, host: &dyn ClientHost) -> &'a [Other] {
     let time = host.millis();
-    if !host.setting_bool("players").unwrap_or(true) {
+    if !host.setting_bool("players").unwrap_or(false) {
         s.players.others.clear();
     } else if time.abs_diff(s.players.read_at) >= EVERY_MS {
         s.players = Players { others: read(host).unwrap_or_default(), read_at: time };
