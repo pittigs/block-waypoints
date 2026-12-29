@@ -70,49 +70,19 @@ impl Region {
         out
     }
 
+    /// The whole file at once.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = HEADER.to_vec();
-        out.extend([0; 4]);
-        // Colours: a count below 128 is that many plus one bytes as they are, above it one byte repeated.
-        let c = &self.colors;
-        let run = |i: usize| c[i..].iter().take(130).take_while(|v| **v == c[i]).count();
-        let mut i = 0;
-        while i < CELLS {
-            let n = run(i);
-            if n >= 3 {
-                out.extend([(n + 125) as u8, c[i]]);
-                i += n;
-                continue;
+        let mut encoder = Encoder::new(self);
+        loop {
+            if let Some(bytes) = encoder.step(CELLS) {
+                return bytes;
             }
-            let start = i;
-            while i < CELLS && i - start < 128 && run(i) < 3 {
-                i += 1;
-            }
-            out.push((i - start - 1) as u8);
-            out.extend_from_slice(&c[start..i]);
         }
-        // Heights of the seen columns: the step from the one before; a 0 is followed by how many more follow.
-        let (mut last, mut same) = (0i32, 0u32);
-        for (h, _) in self.heights.iter().zip(c).filter(|(_, c)| **c != 0) {
-            let by = *h as i32 - last;
-            last = *h as i32;
-            if by == 0 {
-                same += 1;
-                continue;
-            }
-            flush(&mut out, &mut same);
-            varint(&mut out, ((by << 1) ^ (by >> 31)) as u32);
-        }
-        flush(&mut out, &mut same);
-        let sum = checksum(&out[8..]);
-        out[4..8].copy_from_slice(&sum.to_le_bytes());
-        out
     }
-
     /// None for a damaged file.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let body = bytes.get(8..)?;
-        if bytes[..4] != HEADER[..] || bytes[4..8] != checksum(body).to_le_bytes() {
+        if bytes[..4] != HEADER[..] || bytes[4..8] != checksum(SUM_START, body).to_le_bytes() {
             return None;
         }
         let mut colors = Vec::with_capacity(CELLS);
@@ -148,6 +118,86 @@ impl Region {
     }
 }
 
+/// Writes a region's file in small steps, so that no tick of the game waits for all of it.
+pub struct Encoder {
+    region: Region,
+    out: Vec<u8>,
+    colors: usize,
+    heights: usize,
+    last: i32,
+    same: u32,
+    summed: usize,
+    sum: u32,
+}
+
+impl Encoder {
+    /// The region as it is now; what changes later is not in the file.
+    pub fn new(region: &Region) -> Self {
+        let mut out = HEADER.to_vec();
+        out.extend([0; 4]);
+        Self { region: region.clone(), out, colors: 0, heights: 0, last: 0, same: 0, summed: 8, sum: SUM_START }
+    }
+    /// Works on about `cells` columns; the file once it is done.
+    pub fn step(&mut self, cells: usize) -> Option<Vec<u8>> {
+        if self.colors < CELLS {
+            self.pack_colors(self.colors.saturating_add(cells).min(CELLS));
+        } else if self.heights < CELLS {
+            self.pack_heights(self.heights.saturating_add(cells).min(CELLS));
+        } else {
+            let to = self.summed.saturating_add(cells).min(self.out.len());
+            self.sum = checksum(self.sum, &self.out[self.summed..to]);
+            self.summed = to;
+            if to == self.out.len() {
+                self.out[4..8].copy_from_slice(&self.sum.to_le_bytes());
+                return Some(std::mem::take(&mut self.out));
+            }
+        }
+        None
+    }
+    /// Colours: a count below 128 is that many plus one bytes as they are, above it one byte repeated.
+    fn pack_colors(&mut self, to: usize) {
+        let c = &self.region.colors;
+        let run = |i: usize| c[i..].iter().take(130).take_while(|v| **v == c[i]).count();
+        let mut i = self.colors;
+        while i < to {
+            let n = run(i);
+            if n >= 3 {
+                self.out.extend([(n + 125) as u8, c[i]]);
+                i += n;
+                continue;
+            }
+            let start = i;
+            while i < CELLS && i - start < 128 && run(i) < 3 {
+                i += 1;
+            }
+            self.out.push((i - start - 1) as u8);
+            self.out.extend_from_slice(&c[start..i]);
+        }
+        self.colors = i;
+    }
+    /// Heights of the seen columns: the step from the one before; a 0 is followed by how many more follow.
+    fn pack_heights(&mut self, to: usize) {
+        for i in self.heights..to {
+            if self.region.colors[i] == 0 {
+                continue;
+            }
+            let h = self.region.heights[i] as i32;
+            let by = h - self.last;
+            self.last = h;
+            if by == 0 {
+                self.same += 1;
+                continue;
+            }
+            flush(&mut self.out, &mut self.same);
+            varint(&mut self.out, ((by << 1) ^ (by >> 31)) as u32);
+        }
+        self.heights = to;
+        if to == CELLS {
+            flush(&mut self.out, &mut self.same);
+        }
+    }
+}
+
 fn flush(out: &mut Vec<u8>, same: &mut u32) {
     if *same > 0 {
         out.push(0);
@@ -174,8 +224,9 @@ fn read_varint(bytes: &[u8], at: &mut usize) -> Option<u32> {
     }
     None
 }
-fn checksum(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0x811C_9DC5, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193))
+const SUM_START: u32 = 0x811C_9DC5;
+fn checksum(from: u32, bytes: &[u8]) -> u32 {
+    bytes.iter().fold(from, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193))
 }
 
 /// Where the map screen looks.
@@ -251,6 +302,16 @@ mod tests {
         assert_eq!(view.to_edge([100.0, -250.0], [10.0, 20.0]), [100.0, 20.0]);
     }
     #[test]
+    fn a_file_made_in_steps_is_the_same() {
+        for r in [Region::new(), terrain()] {
+            for cells in [1000, 32768] {
+                let mut encoder = Encoder::new(&r);
+                let bytes = (0..10_000).find_map(|_| encoder.step(cells));
+                assert!(bytes == Some(r.encode()));
+            }
+        }
+    }
+    #[test]
     fn a_region_survives_its_file() {
         for r in [Region::new(), terrain()] {
             assert!(Region::decode(&r.encode()).as_ref() == Some(&r));
@@ -277,7 +338,7 @@ mod tests {
         // A right checksum over nonsense must not panic either.
         for body in [vec![], vec![255; 40], [255, 4].repeat(3000), vec![127; 9000]] {
             let mut bad = HEADER.to_vec();
-            bad.extend(checksum(&body).to_le_bytes());
+            bad.extend(checksum(SUM_START, &body).to_le_bytes());
             bad.extend(body);
             assert!(Region::decode(&bad).is_none());
         }

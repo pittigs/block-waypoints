@@ -1,12 +1,14 @@
 //! Block Waypoints: waypoints made of one or many blocks, highlighted in the world, with labels,
 //! icons and folders, and a map that remembers where the player was. Everything stays on the client.
 //! `rules.rs` holds the waypoints' rules, `ui.rs` their screen, `map.rs` the map's rules and
-//! `atlas.rs` its recording and screen, `players.rs` the other players on it; the hooks here only connect them to the game.
+//! `atlas.rs` its recording and screen, `players.rs` the other players on it, `worlds.rs`
+//! whose files are whose; the hooks here only connect them to the game.
 mod atlas;
 mod map;
 mod players;
 mod rules;
 mod ui;
+mod worlds;
 
 use mod_api::*;
 use rules::*;
@@ -94,7 +96,7 @@ pub fn player_block(host: &dyn ClientHost) -> Option<(String, Pos)> {
 fn world_identity(host: &dyn ClientHost) -> Option<String> {
     let server = host.client_session().client_server()?;
     if server.integrated_local {
-        Some(format!("local:{}", server.save_folder.or(server.name)?))
+        Some(worlds::identity(host, &server.save_folder.or(server.name)?))
     } else {
         Some(format!("server:{}", server.address?.to_lowercase()))
     }
@@ -338,6 +340,11 @@ impl Hooks for Mod {
         if open {
             host.mod_screen_open(ID);
         }
+    }
+
+    /// Single player's server runs in the same game, so a client mod hears it.
+    fn server_started(&self, host: &mut dyn ServerHost, _: &mut ServerStartedEvent) {
+        worlds::opened(host);
     }
 
     /// The game leaves the world: what isn't written yet is written now.

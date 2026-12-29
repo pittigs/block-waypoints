@@ -23,7 +23,7 @@ Not included: online sharing, importing wWaypoints files.
 - The world map holds what the game had loaded near you, as it was then. The Nether is not recorded yet, and caves are not shown.
 - The corner map is drawn by Horizon and shows loaded chunks only. Beside another minimap mod, put them in different corners.
 - The map stops growing at 3500 files or 900 MiB over all worlds, so waypoints can always be saved. Delete a world's folder in `map` to make room.
-- A new world with the same folder name as a deleted one starts with the old one's map and waypoints.
+- A new world in the folder of a deleted one starts empty; the old one's files stay and count towards the limit above. Worlds are told apart by their seed.
 - A sneaking player near you still shows; the game does not tell a mod that they sneak.
 - Players a server does not send do not show: invisible ones, spectators, and far ones when its `locator_bar` rule is off. **Multiplayer:** some servers forbid maps, waypoints or showing players. Check the rules of a server first.
 - Labels of waypoints that lie behind each other overlap.
