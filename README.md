@@ -5,6 +5,8 @@ Waypoints made of blocks, and a map that remembers where you were, for [Horizon]
 - **H**: make a waypoint of the block you look at. Hold and sweep to paint several blocks into one waypoint. Press it on a waypoint's block to take that block out again. With no block in reach, the waypoint is made at your feet.
 - **J**: the list, with search, folders, colours, icons, hide, delete and undo.
 - **M**: the world map. Drag to move, wheel to zoom, right click for a new waypoint, click a waypoint to edit it.
+- On the world map, the button at the top right shows another dimension you have a map or waypoints of. Between Overworld and Nether the view stays at the matching place (1:8), the violet arrow is where a portal from here would lead, and the second line at the top left converts the cursor's place.
+- The Nether is mapped in layers 16 blocks high, each when you are in it. The map follows your height; `-` and `+` show other layers, a click on the height follows you again. Black is solid rock.
 - Corner map: off at first. Turn it on with the button on the world map; corner, size, zoom, shape, turning and names are in the settings.
 - Other players can show on both maps (off at first, turn it on in the settings): with their head on the world map, as a named dot on the corner map. Players near you are exact; farther ones come from the server's locator bar, and `~` marks those of whom it tells only the chunk or the direction.
 - Show/hide everything: a key without a default; set it in the mod's settings.
@@ -20,7 +22,7 @@ Not included: online sharing, importing wWaypoints files.
 
 ## Known limits
 
-- The world map holds what the game had loaded near you, as it was then. The Nether is not recorded yet, and caves are not shown.
+- The world map holds what the game had loaded near you, as it was then. Caves outside the Nether are not shown.
 - The corner map is drawn by Horizon and shows loaded chunks only. Beside another minimap mod, put them in different corners.
 - The map stops growing at 3500 files or 900 MiB over all worlds, so waypoints can always be saved. Delete a world's folder in `map` to make room.
 - A new world in the folder of a deleted one starts empty; the old one's files stay and count towards the limit above. Worlds are told apart by their seed.
