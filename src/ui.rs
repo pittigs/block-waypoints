@@ -49,6 +49,8 @@ pub struct Ui {
     max_scroll: f32,
     focus: Option<WidgetId>,
     error: Option<&'static str>,
+    /// A form opened on the map goes back to the map, not to the list.
+    over_map: bool,
     pub close: bool,
 }
 
@@ -88,7 +90,7 @@ impl Ui {
         let search = widgets.add_text_field(TextField::new([0.0; 4], MAX_NAME));
         Self {
             page: Page::List, widgets, search, fields: Vec::new(), hits: Vec::new(),
-            scroll: 0.0, max_scroll: 0.0, focus: None, error: None, close: false,
+            scroll: 0.0, max_scroll: 0.0, focus: None, error: None, over_map: false, close: false,
         }
     }
     fn form(page: Page, values: &[(&str, usize)]) -> Self {
@@ -109,6 +111,23 @@ impl Ui {
         let name = w.name.clone();
         let values = [(&*name, MAX_NAME), (&*b[0], 9), (&*b[1], 9), (&*b[2], 9), (&*color, 7), ("", 32)];
         Self::form(Page::Waypoint(w), &values)
+    }
+    /// The form for a waypoint that isn't in the store yet.
+    pub fn new_waypoint(s: &Session, host: &dyn ClientHost, dim: String, pos: Pos) -> Self {
+        Self::waypoint(Waypoint {
+            id: 0, name: s.store.free_name(&tr(host, "new_waypoint")), dim, blocks: vec![pos],
+            color: s.store.next_color(), icon: "minecraft:compass".into(), hidden: false,
+            folder: None, death: false,
+        })
+    }
+    pub fn over_map(mut self) -> Self {
+        self.over_map = true;
+        self
+    }
+    /// What a form gives way to.
+    fn leave(s: &mut Session) {
+        let map = s.ui.as_ref().is_some_and(|ui| ui.over_map);
+        s.ui = (!map).then(Self::list);
     }
     fn folder(f: Folder) -> Self {
         let name = f.name.clone();
@@ -172,15 +191,10 @@ impl Ui {
         ui.error = None;
         match action {
             Action::Close => ui.close = true,
-            Action::Back => s.ui = Some(Self::list()),
+            Action::Back => Self::leave(s),
             Action::NewHere => {
                 let Some((dim, pos)) = crate::player_block(host) else { return };
-                let w = Waypoint {
-                    id: 0, name: s.store.free_name(&tr(host, "new_waypoint")), dim, blocks: vec![pos],
-                    color: s.store.next_color(), icon: "minecraft:compass".into(), hidden: false,
-                    folder: None, death: false,
-                };
-                s.ui = Some(Self::waypoint(w));
+                s.ui = Some(Self::new_waypoint(s, host, dim, pos));
             }
             Action::NewFolder => {
                 let name = tr(host, "new_folder");
@@ -266,7 +280,7 @@ impl Ui {
                     s.store.remove_folder(folder);
                 }
                 s.store.waypoints.retain(|w| w.id != waypoint || waypoint == 0);
-                s.ui = Some(Self::list());
+                Self::leave(s);
             }
         }
     }
@@ -320,7 +334,7 @@ impl Ui {
                 }
             }
         }
-        s.ui = Some(Self::list());
+        Self::leave(s);
     }
 
     pub fn draw(s: &mut Session, host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2]) {
