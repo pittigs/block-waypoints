@@ -1,6 +1,10 @@
 //! Block Waypoints: waypoints made of one or many blocks, highlighted in the world, with labels,
-//! icons and folders. Everything stays on the client. `rules.rs` holds the rules, `ui.rs` the
-//! screen; the hooks here only connect them to the game.
+//! icons and folders, and a map that remembers where the player was. Everything stays on the client.
+//! `rules.rs` holds the waypoints' rules, `ui.rs` their screen, `map.rs` the map's rules and
+//! `atlas.rs` its recording and screen, `players.rs` the other players on it; the hooks here only connect them to the game.
+mod atlas;
+mod map;
+mod players;
 mod rules;
 mod ui;
 
@@ -40,6 +44,11 @@ pub struct Session {
     dirty: bool,
     undo: Vec<Store>,
     ui: Option<Ui>,
+    atlas: atlas::Atlas,
+    players: players::Players,
+    /// The map screen; `ui` lies over it when both are open.
+    screen: Option<atlas::Screen>,
+    flip_corner: bool,
     paint: Option<Paint>,
     held: bool,
     items: Vec<Item>,
@@ -124,6 +133,7 @@ fn open_session(host: &dyn ClientHost, identity: String) -> Session {
         .collect();
     Session {
         identity, store, locked, dirty: false, undo: Vec::new(), ui: None, paint: None, held: false,
+        atlas: atlas::Atlas::default(), players: players::Players::default(), screen: None, flip_corner: false,
         items, shapes: HashMap::new(), toast,
     }
 }
@@ -136,6 +146,15 @@ fn save(host: &dyn ClientHost, s: &mut Session) {
         .is_ok_and(|path| host.data_files().write(&path, s.store.save().as_bytes()).is_ok());
     if !done {
         s.toast = Some((tr(host, "not_saved"), host.millis() + 4 * TOAST_MS));
+    }
+}
+
+fn save_everything(host: &dyn ClientHost) {
+    if let Ok(mut state) = STATE.lock()
+        && let Some(s) = state.as_mut()
+    {
+        save(host, s);
+        s.atlas.save_all(host);
     }
 }
 
@@ -215,7 +234,7 @@ struct Mod;
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
-        for (id, key) in [("create", "key.keyboard.h"), ("list", "key.keyboard.j"), ("toggle", "key.keyboard.unknown")] {
+        for (id, key) in [("create", "key.keyboard.h"), ("list", "key.keyboard.j"), ("map", "key.keyboard.m"), ("toggle", "key.keyboard.unknown")] {
             r.register_key_mapping(
                 KeyRegistration::new(id, key)
                     .label(&format!("{ID}.key.{id}"))
@@ -235,16 +254,26 @@ impl Hooks for Mod {
         ] {
             let _ = r.register_setting(SettingSpec::range(key, label(key), min, max, step, default));
         }
+        let _ = r.register_setting(SettingSpec::toggle("map_save", label("map_save"), true));
+        for key in ["corner", "corner_round", "corner_turn", "corner_names"] {
+            let _ = r.register_setting(SettingSpec::toggle(key, label(key), false));
+        }
+        let _ = r.register_setting(SettingSpec::toggle("players", label("players"), true));
+        let corners = ["top_right", "top_left", "bottom_right", "bottom_left"].map(&label);
+        let _ = r.register_setting(SettingSpec::choice("corner_at", label("corner_at"), corners, 0));
+        let _ = r.register_setting(SettingSpec::range("corner_size", label("corner_size"), 48.0, 192.0, 8.0, 96.0));
+        let _ = r.register_setting(SettingSpec::range("corner_zoom", label("corner_zoom"), 0.5, 4.0, 0.5, 1.0));
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         let create = host.consume_click(ID, "create");
         let list = host.consume_click(ID, "list");
+        let map = host.consume_click(ID, "map");
         let toggle = host.consume_click(ID, "toggle");
         while host.consume_click(ID, "create") {}
         let identity = host.local_player().and_then(|_| world_identity(host));
         let own_screen = host.mod_screen() == Some(ID);
-        let (mut open, mut close) = (false, false);
+        let (mut open, mut close, mut flip) = (false, false, false);
         if toggle {
             let on = host.setting_bool("show").unwrap_or(true);
             host.set_setting(ID, "show", if on { "false" } else { "true" });
@@ -253,6 +282,7 @@ impl Hooks for Mod {
             if state.as_ref().map(|s| &s.identity) != identity.as_ref() {
                 if let Some(s) = state.as_mut() {
                     save(host, s);
+                    atlas::close(s, host);
                 }
                 *state = identity.map(|identity| open_session(host, identity));
             }
@@ -281,24 +311,56 @@ impl Hooks for Mod {
             }
 
             if own_screen {
-                if s.ui.as_ref().is_none_or(|ui| ui.close) {
+                if s.ui.as_ref().is_some_and(|ui| ui.close) {
                     s.ui = None;
-                    close = true;
                 }
+                close = s.ui.is_none() && s.screen.is_none();
             } else {
-                s.ui = None;
+                (s.ui, s.screen) = (None, None);
                 if list {
                     s.ui = Some(Ui::list());
-                    open = true;
+                } else if map {
+                    s.screen = player_at(host).map(|(_, at)| atlas::Screen::new(at));
                 }
+                open = s.ui.is_some() || s.screen.is_some();
             }
+            atlas::tick(s, host);
+            flip = std::mem::take(&mut s.flip_corner);
         }
         // Outside the lock: a screen change fires hooks.
+        if flip {
+            let on = host.setting_bool("corner").unwrap_or(false);
+            host.set_setting(ID, "corner", if on { "false" } else { "true" });
+        }
         if close {
             host.mod_screen_close(ID);
         }
         if open {
             host.mod_screen_open(ID);
+        }
+    }
+
+    /// The game leaves the world: what isn't written yet is written now.
+    fn client_disconnecting(&self, host: &dyn ClientHost, _: &mut ClientDisconnectingEvent) {
+        save_everything(host);
+    }
+    /// Closing the game's window may come without a disconnect.
+    fn client_stopping(&self, host: &mut dyn ClientHost, _: &mut ClientStoppingEvent) {
+        save_everything(host);
+    }
+
+    fn minimap(&self, host: &dyn ClientHost, _: &mut MinimapEvent) -> Option<Minimap> {
+        atlas::corner(host)
+    }
+    fn minimap_markers(&self, host: &dyn ClientHost, event: &mut MinimapMarkersEvent<'_>) {
+        if let Ok(mut state) = STATE.lock()
+            && let Some(s) = state.as_mut()
+        {
+            // Players first: the game draws only so many.
+            players::corner_markers(s, host, event.markers, atlas::CORNER_MARKERS / 2);
+            if host.setting_bool("show").unwrap_or(true) {
+                atlas::corner_markers(s, host, event.markers);
+            }
         }
     }
 
@@ -422,21 +484,36 @@ impl Hooks for Mod {
         if let Ok(mut state) = STATE.lock()
             && let Some(s) = state.as_mut()
         {
+            // Under a form the map stays in sight, but not under the cursor.
+            let mouse = if s.ui.is_some() { [-1000.0; 2] } else { event.screen.mouse };
+            atlas::draw(s, host, event.draw, mouse);
             Ui::draw(s, host, event.draw, event.screen.mouse);
         }
     }
 
     fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
-        on_screen(host, |s| Ui::click(s, host, event.screen.mouse, event.button, event.modifiers))
+        on_screen(host, |s| match s.ui {
+            Some(_) => Ui::click(s, host, event.screen.mouse, event.button, event.modifiers),
+            None => atlas::pressed(s, host, event.screen.mouse, event.button),
+        })
     }
     fn screen_mouse_button_released_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonReleasedPreEvent<'_>) -> Flow {
-        on_screen(host, |s| s.ui.iter_mut().for_each(|ui| ui.released(event.button)))
+        on_screen(host, |s| match &mut s.ui {
+            Some(ui) => ui.released(event.button),
+            None => atlas::released(s, event.screen.mouse, event.button),
+        })
     }
     fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
-        on_screen(host, |s| s.ui.iter_mut().for_each(|ui| ui.dragged(host, event.screen.mouse, event.button)))
+        on_screen(host, |s| match &mut s.ui {
+            Some(ui) => ui.dragged(host, event.screen.mouse, event.button),
+            None => atlas::dragged(s, event.screen.mouse),
+        })
     }
     fn screen_mouse_scrolled_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
-        on_screen(host, |s| s.ui.iter_mut().for_each(|ui| ui.wheel(event.scroll[1] as f32)))
+        on_screen(host, |s| match &mut s.ui {
+            Some(ui) => ui.wheel(event.scroll[1] as f32),
+            None => atlas::wheel(s, event.screen.mouse, event.scroll[1] as f32),
+        })
     }
     fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
         on_screen(host, |s| s.ui.iter_mut().for_each(|ui| ui.typed(host, event.c)))
