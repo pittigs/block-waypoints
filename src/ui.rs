@@ -22,12 +22,15 @@ enum Action {
     Undo,
     Toggle(Row),
     Edit(Row),
+    OnMap(u32),
     Collapse(u32),
     Color(u32),
     Icon(String),
     NextFolder,
     Save,
     Delete,
+    /// To everyone in chat; the first click only asks.
+    Share(u32),
     Back,
 }
 
@@ -49,6 +52,8 @@ pub struct Ui {
     max_scroll: f32,
     focus: Option<WidgetId>,
     error: Option<&'static str>,
+    /// Share was clicked once.
+    sure: bool,
     /// A form opened on the map goes back to the map, not to the list.
     over_map: bool,
     pub close: bool,
@@ -90,7 +95,7 @@ impl Ui {
         let search = widgets.add_text_field(TextField::new([0.0; 4], MAX_NAME));
         Self {
             page: Page::List, widgets, search, fields: Vec::new(), hits: Vec::new(),
-            scroll: 0.0, max_scroll: 0.0, focus: None, error: None, over_map: false, close: false,
+            scroll: 0.0, max_scroll: 0.0, focus: None, error: None, sure: false, over_map: false, close: false,
         }
     }
     fn form(page: Page, values: &[(&str, usize)]) -> Self {
@@ -113,9 +118,9 @@ impl Ui {
         Self::form(Page::Waypoint(w), &values)
     }
     /// The form for a waypoint that isn't in the store yet.
-    pub fn new_waypoint(s: &Session, host: &dyn ClientHost, dim: String, pos: Pos) -> Self {
+    pub fn new_waypoint(s: &Session, name: &str, dim: String, pos: Pos) -> Self {
         Self::waypoint(Waypoint {
-            id: 0, name: s.store.free_name(&tr(host, "new_waypoint")), dim, blocks: vec![pos],
+            id: 0, name: s.store.free_name(name), dim, blocks: vec![pos],
             color: s.store.next_color(), icon: "minecraft:compass".into(), hidden: false,
             folder: None, death: false,
         })
@@ -189,12 +194,27 @@ impl Ui {
     fn act(s: &mut Session, host: &dyn ClientHost, action: Action) {
         let Some(ui) = &mut s.ui else { return };
         ui.error = None;
+        let sure = std::mem::take(&mut ui.sure);
         match action {
+            Action::OnMap(id) => {
+                if let Some(w) = s.store.waypoint(id).cloned() {
+                    crate::atlas::show(s, &w);
+                }
+            }
+            Action::Share(id) => {
+                if sure {
+                    // Sending needs the tick.
+                    s.share = Some(id);
+                    Self::leave(s);
+                } else {
+                    ui.sure = true;
+                }
+            }
             Action::Close => ui.close = true,
             Action::Back => Self::leave(s),
             Action::NewHere => {
                 let Some((dim, pos)) = crate::player_block(host) else { return };
-                s.ui = Some(Self::new_waypoint(s, host, dim, pos));
+                s.ui = Some(Self::new_waypoint(s, &tr(host, "new_waypoint"), dim, pos));
             }
             Action::NewFolder => {
                 let name = tr(host, "new_folder");
@@ -386,6 +406,10 @@ impl Ui {
     fn title(&self, host: &dyn ClientHost, draw: &mut dyn DrawContext, area: Rect, title: &str) {
         match self.error {
             Some(e) => draw.text(&tr(host, e), [area[0], area[1]], 0xFFFF8080, true),
+            None if self.sure => {
+                let text = fit(draw, &tr(host, "share_sure"), area[2]);
+                draw.text(&text, [area[0], area[1]], 0xFFFFD070, true);
+            }
             None => draw.text(title, [area[0], area[1]], WHITE, true),
         }
     }
@@ -417,6 +441,7 @@ impl Ui {
             draw.text(&fit(draw, &text, w), [x, view[1] + 6.0], MUTED, true);
         }
         let here = crate::player_at(host);
+        let mut tip = None;
         let _ = draw.push_clip(view);
         draw.scroll_area(view, self.scroll, self.max_scroll);
         let first = (self.scroll / ROW_H) as usize;
@@ -459,7 +484,14 @@ impl Ui {
                         _ => p.dim.rsplit(':').next().unwrap_or_default().replace('_', " "),
                     };
                     let far = fit(draw, &far, 70.0);
-                    let far_left = toggle[0] - 4.0 - draw.text_width(&far);
+                    let over = inside(cut(edit, view), mouse);
+                    let _ = draw.widget_button(edit, &Text::literal(""), true, over);
+                    icon(host, draw, "minecraft:filled_map", p.color, [edit[0] + 3.0, edit[1] + 2.0], 12.0);
+                    self.hits.push((cut(edit, view), Action::OnMap(id)));
+                    if over {
+                        tip = Some(tr(host, "on_map"));
+                    }
+                    let far_left = edit[0] - 4.0 - draw.text_width(&far);
                     draw.text(&far, [far_left, top + 6.0], MUTED, true);
                     draw.fill([name_left - 3.0, top + 3.0, 1.0, 14.0], 0xFF000000 | p.color);
                     draw.text(&fit(draw, &p.name, far_left - name_left - 4.0), [name_left + 1.0, top + 6.0], color, true);
@@ -479,6 +511,9 @@ impl Ui {
             (tr(host, "done"), true, Action::Close),
         ];
         self.buttons(draw, mouse, area, items);
+        if let Some(tip) = tip {
+            let _ = draw.gui_tooltip(&[Text::literal(tip)], mouse);
+        }
     }
 
     fn folder_button(&mut self, s: &Session, host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2], r: Rect, at: Option<u32>) {
@@ -570,6 +605,7 @@ impl Ui {
             (tr(host, "cancel"), true, Action::Back),
         ];
         if p.id != 0 {
+            items.push((tr(host, if self.sure { "share_yes" } else { "share" }), true, Action::Share(p.id)));
             items.push((tr(host, "delete"), true, Action::Delete));
         }
         self.buttons(draw, mouse, area, items);

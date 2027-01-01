@@ -17,6 +17,30 @@ pub const LAYER: i32 = 16;
 /// and down at the border does not change it each time.
 const SLACK: i32 = 3;
 
+/// Stands for the surface among the layers: above every cave.
+pub const SURFACE: i32 = i32::MAX;
+/// Ticks a player has to be under the ground, or out of it, before the map changes: a doorway or a
+/// shaft is passed through without it.
+const SETTLED: u32 = 20;
+
+/// Whether the player counts as under the ground.
+#[derive(Default)]
+pub struct Under {
+    deep: bool,
+    since: u32,
+}
+impl Under {
+    /// Once a tick, with what is true right now.
+    pub fn update(&mut self, now: bool) -> bool {
+        self.since = if now == self.deep { 0 } else { self.since + 1 };
+        if self.since >= SETTLED {
+            self.deep = now;
+            self.since = 0;
+        }
+        self.deep
+    }
+}
+
 /// The layer for feet at `y`, coming from layer `now`.
 pub fn layer_of(y: i32, now: Option<i32>) -> i32 {
     match now {
@@ -92,6 +116,11 @@ impl Region {
     }
     pub fn height(&self, cell: usize) -> Option<i32> {
         (self.colors[cell] != 0).then(|| self.heights[cell] as i32)
+    }
+
+    /// The colours of a row's columns `xs`, every `step`th.
+    pub fn row(&self, z: usize, xs: std::ops::Range<usize>, step: usize) -> impl Iterator<Item = u8> {
+        self.colors[z * SIDE..][xs].iter().step_by(step).copied()
     }
 
     /// RGBA of the square of `size` blocks at `[x, z]`, every `step`th column.
@@ -344,6 +373,16 @@ mod tests {
         assert_eq!(layer_of(50, Some(2)), 2);
         assert_eq!(layer_of(51, Some(2)), 3);
         assert_eq!(layer_of(-1, None), -1);
+    }
+    #[test]
+    fn a_short_way_under_a_roof_is_not_a_cave() {
+        let mut under = Under::default();
+        assert!(!(1..SETTLED).any(|_| under.update(true)));
+        assert!(!under.update(false));
+        assert!(!(1..SETTLED).any(|_| under.update(true)));
+        assert!(under.update(true));
+        assert!((1..SETTLED).all(|_| under.update(false)));
+        assert!(!under.update(false));
     }
     #[test]
     fn a_column_shows_the_floor_of_its_cavern() {

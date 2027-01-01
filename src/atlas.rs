@@ -1,6 +1,8 @@
 //! The saved map in the game: it records the terrain the client holds, keeps it in files, and
 //! draws the map screen and the markers of the corner map.
-use crate::map::{self, Encoder, Region, SIDE, View};
+use crate::map::{self, Encoder, Region, SIDE, SURFACE, View};
+use crate::picture::{Area, Job, Source};
+use crate::players::{self, Deed};
 use crate::rules::*;
 use crate::ui::{Ui, icon};
 use crate::{ID, Session, TOAST_MS, player_at, tr};
@@ -17,6 +19,8 @@ const KEPT: usize = 32;
 const CHUNKS_A_TICK: usize = 4;
 /// Of a layer; all of a chunk's blocks are read for it.
 const LAYERS_A_TICK: usize = 2;
+/// Of a cave layer, whose chunks are higher, and recorded besides the surface.
+const CAVES_A_TICK: usize = 1;
 const PICTURES_A_TICK: usize = 2;
 /// A chunk that keeps changing is read again this many ticks later.
 const AGAIN: u64 = 40;
@@ -29,12 +33,51 @@ const COLUMNS_A_TICK: usize = 16_384;
 /// Markers the game draws on the corner map.
 pub const CORNER_MARKERS: usize = 64;
 
-/// A region's x and z, and its layer: 0 where the map shows the surface.
+/// Pictures of the map, for the player to take. They share Horizon's limits with everything else,
+/// so there is room for only so many.
+const PICTURES: &str = "pictures";
+const MAX_PICTURES: usize = 200;
+const MAX_PICTURE_BYTES: u64 = 64 << 20;
+/// What a picture may take of a tick.
+const PICTURE_MS: u64 = 6;
+
+/// A region's x and z, and its layer.
 type Place = [i32; 3];
 const NETHER: &str = "minecraft:the_nether";
 const OVERWORLD: &str = "minecraft:overworld";
+const END: &str = "minecraft:the_end";
 /// Names the dimension in its folder, whose own name has it only as a hash.
 const NAME_FILE: &str = "dimension";
+
+/// The chunks to read for one kind of map.
+#[derive(Default)]
+struct Queue {
+    /// When each waiting chunk may be read.
+    due: HashMap<[i32; 2], u64>,
+    read: HashMap<[i32; 2], u64>,
+}
+impl Queue {
+    fn changed(&mut self, chunk: [i32; 2], tick: u64) {
+        let at = self.read.get(&chunk).map_or(tick, |t| (t + AGAIN).max(tick));
+        self.due.entry(chunk).or_insert(at);
+    }
+    fn gone(&mut self, chunk: [i32; 2]) {
+        self.due.remove(&chunk);
+        self.read.remove(&chunk);
+    }
+    /// The next chunks to read, the nearest first.
+    fn take(&mut self, here: [i64; 2], tick: u64, most: usize) -> Vec<[i32; 2]> {
+        let far = |c: &[i32; 2]| (c[0] as i64 - here[0]).pow(2) + (c[1] as i64 - here[1]).pow(2);
+        let mut ready: Vec<[i32; 2]> = self.due.iter().filter(|(_, t)| **t <= tick).map(|(c, _)| *c).collect();
+        ready.sort_unstable_by_key(far);
+        ready.truncate(most);
+        for chunk in &ready {
+            self.due.remove(chunk);
+            self.read.insert(*chunk, tick);
+        }
+        ready
+    }
+}
 
 #[derive(Default)]
 struct Loaded {
@@ -60,8 +103,12 @@ pub struct Atlas {
     pub dim: String,
     folder: String,
     named: bool,
-    /// The layer the player is in, where the dimension has a roof; 0 elsewhere.
+    /// The layer the player is in: in the Nether and in a cave; `SURFACE` elsewhere.
     layer: i32,
+    followed: bool,
+    under: map::Under,
+    /// Caves are recorded and shown.
+    caves: bool,
     files: HashSet<Place>,
     loaded: HashMap<Place, Loaded>,
     pictures: HashSet<Place>,
@@ -72,9 +119,8 @@ pub struct Atlas {
     names: HashMap<String, u8>,
     cursor: Option<ChunkDeltaCursor>,
     resident: HashSet<[i32; 2]>,
-    /// When each waiting chunk may be read.
-    due: HashMap<[i32; 2], u64>,
-    read: HashMap<[i32; 2], u64>,
+    surface: Queue,
+    deep: Queue,
     saving: Vec<Place>,
     saving_since: u64,
     writing: Option<Writing>,
@@ -92,6 +138,13 @@ pub struct Screen {
     other: Option<Atlas>,
     /// The dimension to change to; that reads files, so the tick does it.
     wanted: Option<String>,
+    /// The place to go to, in that dimension.
+    goal: Option<[f64; 3]>,
+    /// The waypoint the map was opened for; it shows even when it is hidden.
+    marked: Option<u32>,
+    /// The player clicked on, and whether the map goes with them.
+    player: Option<u128>,
+    follow: bool,
     /// The dimensions there is something to see of.
     dims: Vec<String>,
     /// The chosen layer; None follows the player.
@@ -103,7 +156,10 @@ pub struct Screen {
 impl Screen {
     pub fn new(at: [f64; 3]) -> Self {
         let view = View { center: [at[0], at[2]], zoom: 1.0, size: [0.0; 2] };
-        Self { view, other: None, wanted: None, dims: Vec::new(), layer: None, pressed: None, last: [0.0; 2], moved: false }
+        Self {
+            view, other: None, wanted: None, goal: None, marked: None, player: None, follow: false, dims: Vec::new(), layer: None,
+            pressed: None, last: [0.0; 2], moved: false,
+        }
     }
 }
 
@@ -125,7 +181,7 @@ fn dim_folder(world: &str, dim: &str) -> String {
 fn dimensions(s: &Session, host: &dyn ClientHost) -> Vec<String> {
     let world = file_name(&s.identity);
     let folders = entries(host, &world_folder(&world));
-    let mut all = vec![OVERWORLD.to_string(), NETHER.to_string(), "minecraft:the_end".to_string()];
+    let mut all = vec![OVERWORLD.to_string(), NETHER.to_string(), END.to_string()];
     all.retain(|dim| folders.iter().any(|(name, _)| dim_folder(&world, dim).ends_with(&format!("/{name}"))));
     for (name, _) in &folders {
         let named = ConfigPath::new(&format!("{}/{name}/{NAME_FILE}", world_folder(&world))).ok();
@@ -172,27 +228,32 @@ impl Atlas {
         let regions = |inside: &[(String, ConfigStat)], layer: i32| -> Vec<Place> {
             inside.iter().filter_map(|(name, _)| map::parse_file_name(name)).map(|[x, z]| [x, z, layer]).collect()
         };
-        let files = if layered(dim) {
-            let layers = inside.iter().filter_map(|(name, _)| name.strip_prefix('y')?.parse::<i32>().ok());
-            layers.flat_map(|k| regions(&entries(host, &format!("{folder}/y{k}")), k)).collect()
-        } else {
-            regions(&inside, 0).into_iter().collect()
-        };
+        let layers = inside.iter().filter_map(|(name, _)| name.strip_prefix('y')?.parse::<i32>().ok());
+        let mut files: HashSet<Place> = layers.flat_map(|k| regions(&entries(host, &format!("{folder}/y{k}")), k)).collect();
+        if !layered(dim) {
+            files.extend(regions(&inside, SURFACE));
+        }
         let named = inside.iter().any(|(name, _)| name == NAME_FILE);
         let (count, bytes) = usage(host);
         let palette = std::array::from_fn(|i| host.block_states().map_color_rgba(i as u8).unwrap_or_default());
         Self {
-            dim: dim.to_string(), folder, named, files, count, bytes, step: 1, palette: Some(Box::new(palette)),
+            dim: dim.to_string(), layer: if layered(dim) { 0 } else { SURFACE }, folder, named, files, count, bytes, step: 1, palette: Some(Box::new(palette)),
             ..Self::default()
         }
     }
     fn path(&self, [x, z, layer]: Place) -> Option<ConfigPath> {
-        let below = if layered(&self.dim) { format!("/y{layer}") } else { String::new() };
+        let below = if layer == SURFACE { String::new() } else { format!("/y{layer}") };
         ConfigPath::new(&format!("{}{below}/{}", self.folder, map::file_name([x, z]))).ok()
     }
     /// The layers there is a map of, the lowest first.
     fn layers(&self) -> Vec<i32> {
+        if !layered(&self.dim) && !self.caves {
+            return vec![SURFACE];
+        }
         let mut all: Vec<i32> = self.files.iter().chain(self.loaded.keys()).map(|at| at[2]).collect();
+        if !layered(&self.dim) {
+            all.push(SURFACE);
+        }
         all.sort_unstable();
         all.dedup();
         all
@@ -226,51 +287,61 @@ impl Atlas {
         self.cursor = Some(news.cursor);
         if news.full {
             self.resident.clear();
-            self.due.clear();
+            self.surface.due.clear();
+            self.deep.due.clear();
         }
+        let queues = [(&mut self.surface, !layered(&self.dim)), (&mut self.deep, self.layer != SURFACE)];
+        let mut queues: Vec<&mut Queue> = queues.into_iter().filter(|(_, used)| *used).map(|(q, _)| q).collect();
         for chunk in &news.changes {
             if !chunk.loaded {
                 self.resident.remove(&chunk.pos);
-                self.due.remove(&chunk.pos);
-                self.read.remove(&chunk.pos);
+                queues.iter_mut().for_each(|q| q.gone(chunk.pos));
                 continue;
             }
             // The first row of the chunk to the south is shaded by this one.
             let south = [chunk.pos[0], chunk.pos[1] + 1];
             if self.resident.insert(chunk.pos) && self.resident.contains(&south) {
-                self.due.entry(south).or_insert(self.tick);
+                for q in &mut queues {
+                    q.due.entry(south).or_insert(self.tick);
+                }
             }
-            let at = self.read.get(&chunk.pos).map_or(self.tick, |t| (t + AGAIN).max(self.tick));
-            self.due.entry(chunk.pos).or_insert(at);
+            queues.iter_mut().for_each(|q| q.changed(chunk.pos, self.tick));
         }
     }
 
     fn record(&mut self, host: &dyn ClientHost, near: [f64; 3]) {
         let here = [near[0], near[2]].map(|v| (v / 16.0).floor() as i64);
-        let far = |c: &[i32; 2]| (c[0] as i64 - here[0]).pow(2) + (c[1] as i64 - here[1]).pow(2);
-        let mut ready: Vec<[i32; 2]> = self.due.iter().filter(|(_, t)| **t <= self.tick).map(|(c, _)| *c).collect();
-        ready.sort_unstable_by_key(far);
-        let most = if layered(&self.dim) { LAYERS_A_TICK } else { CHUNKS_A_TICK };
-        for chunk in ready.into_iter().take(most) {
-            self.due.remove(&chunk);
-            self.read.insert(chunk, self.tick);
-            if layered(&self.dim) {
-                self.read_layer(host, chunk);
-            } else {
-                self.read_chunk(host, chunk);
-            }
+        for chunk in self.surface.take(here, self.tick, CHUNKS_A_TICK) {
+            self.read_chunk(host, chunk);
+        }
+        let most = if layered(&self.dim) { LAYERS_A_TICK } else { CAVES_A_TICK };
+        for chunk in self.deep.take(here, self.tick, most) {
+            self.read_layer(host, chunk);
         }
     }
-    /// The layer the player's feet are in; a new one is recorded from what is loaded.
-    fn follow(&mut self, y: f64) {
-        if !layered(&self.dim) {
-            return;
-        }
-        let layer = map::layer_of(y.floor() as i32, self.read.values().next().map(|_| self.layer));
+    /// The layer the player's feet are in, or the surface; a new one is recorded from what is loaded.
+    fn follow(&mut self, host: &dyn ClientHost, at: [f64; 3], records: bool) {
+        let y = at[1].floor() as i32;
+        let layer = if layered(&self.dim) {
+            map::layer_of(y, self.followed.then_some(self.layer))
+        } else if self.caves && records {
+            let now = under_ground(host, &self.dim, at);
+            match self.under.update(now) {
+                true if now => map::layer_of(y, (self.layer != SURFACE).then_some(self.layer)),
+                // Just out of the cave: its map stays until it is sure.
+                true => self.layer,
+                false => SURFACE,
+            }
+        } else {
+            SURFACE
+        };
+        self.followed = true;
         if layer != self.layer {
             self.layer = layer;
-            self.read.clear();
-            self.due = self.resident.iter().map(|chunk| (*chunk, self.tick)).collect();
+            self.deep = Queue::default();
+            if layer != SURFACE {
+                self.deep.due = self.resident.iter().map(|chunk| (*chunk, self.tick)).collect();
+            }
         }
     }
     /// The region to record into, unless the files are full.
@@ -285,7 +356,7 @@ impl Atlas {
         Some(entry)
     }
 
-    /// Records the player's layer of a chunk of a roofed dimension.
+    /// Records the player's layer of a chunk.
     fn read_layer(&mut self, host: &dyn ClientHost, chunk: [i32; 2]) {
         let Some(level) = host.client_session().client_level() else { return };
         let Some(sections) = host.chunk(level, chunk).and_then(|c| c.sections(host)) else { return };
@@ -343,8 +414,9 @@ impl Atlas {
                             .flatten();
                         (id << 2 | map::shade(id, wx, wz, y, north, 0), y)
                     }
-                    // Under the lava sea there is no open place, and lava is what is to be seen.
-                    None if block(x, top, z) == map::LAVA => (map::LAVA << 2, top),
+                    // Under the lava sea and in flooded caves there is no open place; the liquid is
+                    // what is to be seen.
+                    None if matches!(block(x, top, z), map::LAVA | map::WATER) => (block(x, top, z) << 2, top),
                     None => (map::ROCK << 2, top),
                 };
                 changed |= region.set(map::cell_of(wx, wz), color, y as i16);
@@ -390,7 +462,7 @@ impl Atlas {
             Vec::new()
         };
         let [rx, rz] = map::region_of(x0, z0);
-        let Some(entry) = self.region(host, [rx, rz, 0]) else { return };
+        let Some(entry) = self.region(host, [rx, rz, SURFACE]) else { return };
         let Some(region) = &mut entry.region else { return };
         let mut changed = false;
         for i in 16..places.len() {
@@ -537,6 +609,16 @@ impl Atlas {
     }
 }
 
+/// Whether the player is in the dark with solid ground overhead. Deep water is dark too, but has
+/// no ground above it; the End is dark everywhere.
+fn under_ground(host: &dyn ClientHost, dim: &str, at: [f64; 3]) -> bool {
+    let [x, y, z] = at.map(|v| v.floor() as i32);
+    let Some(level) = host.client_session().client_level().filter(|_| dim != END) else { return false };
+    let ground = host.client_surface_heights(&[(x, z)], Heightmap::OceanFloor);
+    let ground = ground.ok().and_then(|all| all.first().copied().flatten());
+    ground.is_some_and(|top| y + 1 < top) && level.brightness(host, LightLayer::Sky, [x, y + 1, z]) == Some(0)
+}
+
 /// Once a tick: the map follows the player's dimension, records, saves and keeps the screen's pictures.
 pub fn tick(s: &mut Session, host: &mut dyn ClientHost) {
     let Some((dim, at)) = player_at(host) else { return };
@@ -553,11 +635,16 @@ pub fn tick(s: &mut Session, host: &mut dyn ClientHost) {
             screen.dims = dims;
         }
     }
+    let caves = host.setting_bool("caves").unwrap_or(false);
+    s.atlas.caves = caves;
     change_dimension(s, host, at);
+    follow_player(s);
+    make_picture(s, host);
     let atlas = &mut s.atlas;
     atlas.tick += 1;
-    atlas.follow(at[1]);
-    if !atlas.stopped && host.setting_bool("map_save").unwrap_or(true) {
+    let records = !atlas.stopped && host.setting_bool("map_save").unwrap_or(true);
+    atlas.follow(host, at, records);
+    if records {
         atlas.watch(host);
         atlas.record(host, at);
         if atlas.stopped {
@@ -594,23 +681,155 @@ pub fn tick(s: &mut Session, host: &mut dyn ClientHost) {
 /// Shows the dimension that was asked for, at the place that belongs to the one in the middle now.
 fn change_dimension(s: &mut Session, host: &mut dyn ClientHost, me: [f64; 3]) {
     let Some(screen) = &mut s.screen else { return };
-    let Some(to) = screen.wanted.take() else { return };
-    let from = screen.other.as_ref().map_or(&s.atlas.dim, |o| &o.dim).clone();
-    let home = (to == s.atlas.dim).then_some([me[0], me[2]]);
+    if let Some(to) = screen.wanted.take() {
+        show_dimension(screen, &mut s.atlas, host, &file_name(&s.identity), to, me);
+    }
+    if let Some([x, y, z]) = screen.goal.take() {
+        screen.view.center = [x, z];
+        let atlas = screen.other.as_ref().unwrap_or(&s.atlas);
+        let layer = if layered(&atlas.dim) { map::layer_of(y.floor() as i32, None) } else { SURFACE };
+        screen.layer = (layer != atlas.layer && atlas.layers().contains(&layer)).then_some(layer);
+    }
+}
+fn show_dimension(screen: &mut Screen, own: &mut Atlas, host: &mut dyn ClientHost, world: &str, to: String, me: [f64; 3]) {
+    let from = screen.other.as_ref().map_or(&own.dim, |o| &o.dim).clone();
+    let home = (to == own.dim).then_some([me[0], me[2]]);
     screen.view.center = map::through_portal(&from, &to, screen.view.center).or(home).unwrap_or_default();
     screen.layer = None;
     if let Some(mut other) = screen.other.take() {
         other.forget_pictures(host);
     }
-    if to != s.atlas.dim {
-        let mut other = Atlas::open(host, &file_name(&s.identity), &to);
+    screen.player = None;
+    screen.follow = false;
+    if to != own.dim {
+        let mut other = Atlas::open(host, world, &to);
+        other.caves = own.caves;
         // The layer most is known of.
         let count = |k: &i32| other.files.iter().filter(|at| at[2] == *k).count();
-        other.layer = other.layers().into_iter().max_by_key(count).unwrap_or(0);
-        s.atlas.forget_pictures(host);
+        if layered(&to) {
+            other.layer = other.layers().into_iter().max_by_key(count).unwrap_or(0);
+        }
+        own.forget_pictures(host);
         screen.other = Some(other);
     }
 }
+/// Opens the map at a waypoint.
+pub fn show(s: &mut Session, w: &Waypoint) {
+    let mut at = w.anchor();
+    at[1] -= 1.5;
+    let now = looked_at(s).0.dim.clone();
+    let screen = s.screen.get_or_insert_with(|| Screen::new(at));
+    screen.wanted = (now != w.dim).then(|| w.dim.clone());
+    screen.goal = Some(at);
+    screen.marked = Some(w.id);
+    screen.player = None;
+    screen.follow = false;
+    s.ui = None;
+}
+/// Keeps a followed player in the middle.
+fn follow_player(s: &mut Session) {
+    let Some(uuid) = s.screen.as_ref().filter(|screen| screen.follow).and_then(|screen| screen.player) else { return };
+    let at = players::find(s, uuid).filter(|o| o.known != players::Known::Direction).map(|o| o.at);
+    if let Some(screen) = &mut s.screen {
+        match at {
+            Some(at) => screen.view.center = at,
+            None => screen.follow = false,
+        }
+    }
+}
+
+/// Which part of the map a picture shows.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Shot {
+    Seen,
+    Whole,
+}
+pub struct Shooting {
+    job: Job,
+    path: ConfigPath,
+    /// What the pictures already there take.
+    used: u64,
+}
+/// Starts a picture that was asked for, or goes on with one. It goes on when the screen closes.
+fn make_picture(s: &mut Session, host: &mut dyn ClientHost) {
+    if let Some(shot) = s.shot.take()
+        && s.shooting.is_none()
+    {
+        match start_picture(s, host, shot) {
+            Ok(shooting) => {
+                s.shooting = Some(shooting);
+                s.toast = Some((tr(host, "picture_works"), host.millis() + 4 * TOAST_MS));
+            }
+            Err(why) => s.toast = Some((tr(host, why), host.millis() + 2 * TOAST_MS)),
+        }
+    }
+    let Some(shooting) = &mut s.shooting else { return };
+    let load = |path: &ConfigPath| host.data_files().read(path).ok().and_then(|bytes| Region::decode(&bytes));
+    let until = host.millis() + PICTURE_MS;
+    let file = loop {
+        if let Some(file) = shooting.job.step(load) {
+            break file;
+        }
+        if host.millis() >= until {
+            return;
+        }
+    };
+    let fits = shooting.used + file.len() as u64 <= MAX_PICTURE_BYTES;
+    let text = if !fits {
+        tr(host, "picture_full")
+    } else if host.data_files().write(&shooting.path, &file).is_err() {
+        tr(host, "picture_failed")
+    } else {
+        host.open_folder(ClientFolder::Data);
+        tr(host, "picture_done").replace("%s", shooting.path.as_str())
+    };
+    s.toast = Some((text, host.millis() + 4 * TOAST_MS));
+    s.shooting = None;
+}
+fn start_picture(s: &Session, host: &dyn ClientHost, shot: Shot) -> Result<Shooting, &'static str> {
+    let screen = s.screen.as_ref().ok_or("picture_failed")?;
+    let (atlas, layer) = looked_at(s);
+    let there = entries(host, PICTURES);
+    let used = there.iter().map(|(_, stat)| stat.len).sum();
+    if there.len() >= MAX_PICTURES || used >= MAX_PICTURE_BYTES {
+        return Err("picture_full");
+    }
+    let known: HashSet<[i32; 2]> =
+        atlas.files.iter().chain(atlas.loaded.keys()).filter(|at| at[2] == layer).map(|at| [at[0], at[1]]).collect();
+    let (area, large) = match shot {
+        Shot::Whole => (Area::around(known.iter().copied()), 1),
+        Shot::Seen => {
+            let corner = |at| screen.view.to_world(at).map(|v| v.floor().clamp(-3e7, 3e7) as i32);
+            let to = corner(screen.view.size).map(|v| v + 1);
+            (Some(Area { from: corner([0.0; 2]), to }), screen.view.zoom.max(1.0) as usize)
+        }
+    };
+    let area = area.ok_or("picture_empty")?;
+    let inside = |at: &[i32; 2]| {
+        let corner = at.map(|v| v * SIDE as i32);
+        (0..2).all(|a| corner[a] < area.to[a] && corner[a] + SIDE as i32 > area.from[a])
+    };
+    let sources: HashMap<[i32; 2], Source> = known.into_iter().filter(inside).filter_map(|[x, z]| {
+        // What is in memory can be newer than its file.
+        let at = [x, z, layer];
+        let source = match atlas.loaded.get(&at).and_then(|l| l.region.as_ref()) {
+            Some(region) => Source::Memory(region.clone()),
+            None => Source::File(atlas.path(at)?),
+        };
+        Some(([x, z], source))
+    }).collect();
+    if sources.is_empty() {
+        return Err("picture_empty");
+    }
+    let palette = atlas.palette.as_ref().ok_or("picture_failed")?;
+    let job = Job::new(sources, area, large, palette).ok_or("picture_large")?;
+    let dim: String = atlas.dim.rsplit(':').next().unwrap_or_default().chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(40).collect();
+    let free = (1..).map(|n| format!("{dim}_{n}.png")).find(|name| !there.iter().any(|(n, _)| n == name));
+    let path = ConfigPath::new(&format!("{PICTURES}/{}", free.unwrap_or_default())).map_err(|_| "picture_failed")?;
+    Ok(Shooting { job, path, used })
+}
+
 /// Lets go of the other dimension's pictures, when the map screen closes.
 pub fn leave_screen(s: &mut Session, host: &mut dyn ClientHost) {
     if let Some(other) = s.screen.as_mut().and_then(|screen| screen.other.as_mut()) {
@@ -677,12 +896,15 @@ fn shown<'a>(s: &'a Session, dim: &'a str) -> impl Iterator<Item = &'a Waypoint>
 const BAR: f32 = 26.0;
 const ICON: f32 = 12.0;
 
+/// Which of the buttons under the map makes a picture.
+const PICTURE: usize = 3;
+
 /// The buttons under the map: their place and label.
-fn buttons(host: &dyn ClientHost, size: [f32; 2]) -> [([f32; 4], String); 4] {
+fn buttons(host: &dyn ClientHost, size: [f32; 2]) -> [([f32; 4], String); 5] {
     let on = tr(host, if host.setting_bool("corner").unwrap_or(false) { "on" } else { "off" });
-    let labels = [tr(host, "map_here"), tr(host, "title"), format!("{}: {on}", tr(host, "map_corner")), tr(host, "done")];
-    let width = ((size[0] - 8.0) / 4.0).min(110.0);
-    let left = (size[0] - 4.0 * width) / 2.0;
+    let labels = [tr(host, "map_here"), tr(host, "title"), format!("{}: {on}", tr(host, "map_corner")), tr(host, "map_picture"), tr(host, "done")];
+    let width = ((size[0] - 8.0) / 5.0).min(110.0);
+    let left = (size[0] - 5.0 * width) / 2.0;
     let mut i = -1.0;
     labels.map(|label| {
         i += 1.0;
@@ -707,13 +929,17 @@ fn top_buttons(s: &Session, host: &dyn ClientHost, width: f32) -> Vec<(Top, [f32
     };
     let more = s.screen.as_ref().is_some_and(|screen| screen.dims.len() > 1);
     add(Top::Dimension, 92.0, dimension_name(host, &atlas.dim), more);
-    if layered(&atlas.dim) {
-        let layers = atlas.layers();
-        let from = layer * map::LAYER;
+    let layers = atlas.layers();
+    if layered(&atlas.dim) || layers.len() > 1 || layer != SURFACE {
         let follows = s.screen.as_ref().is_some_and(|screen| screen.layer.is_none() && screen.other.is_none());
         let auto = if follows { format!(" ({})", tr(host, "map_auto")) } else { String::new() };
         add(Top::Higher, 20.0, "+".to_string(), layers.iter().any(|k| *k > layer));
-        add(Top::Layer, 96.0, format!("Y {from}-{}{auto}", from + map::LAYER - 1), !follows);
+        let name = if layer == SURFACE {
+            tr(host, "map_surface")
+        } else {
+            format!("Y {}..{}", layer * map::LAYER, layer * map::LAYER + map::LAYER - 1)
+        };
+        add(Top::Layer, 112.0, format!("{name}{auto}"), !follows);
         add(Top::Lower, 20.0, "-".to_string(), layers.iter().any(|k| *k < layer));
     }
     all
@@ -722,7 +948,7 @@ fn dimension_name(host: &dyn ClientHost, dim: &str) -> String {
     match dim {
         OVERWORLD => tr(host, "dim_overworld"),
         NETHER => tr(host, "dim_nether"),
-        "minecraft:the_end" => tr(host, "dim_end"),
+        END => tr(host, "dim_end"),
         _ => dim.rsplit(':').next().unwrap_or_default().replace('_', " "),
     }
 }
@@ -801,12 +1027,21 @@ pub fn draw(s: &mut Session, host: &dyn ClientHost, draw: &mut dyn DrawContext, 
             marker(host, draw, p, at, names);
         }
     }
+    let dim = looked_at(s).0.dim.clone();
+    // The waypoint the map was opened for, in a white frame.
+    let marked = s.screen.as_ref().and_then(|screen| screen.marked).and_then(|id| s.store.waypoint(id));
+    if let Some(p) = marked.filter(|p| p.dim == dim) {
+        let a = p.anchor();
+        let at = view.to_screen([a[0], a[2]]);
+        let side = ICON + 6.0;
+        draw.fill([at[0] - side / 2.0, at[1] - side / 2.0, side, side], 0xFFFFFFFF);
+        marker(host, draw, p, at, true);
+    }
     if let Some((p, at)) = last {
         marker(host, draw, p, at, true);
     }
-    let dim = looked_at(s).0.dim.clone();
     if dim == s.atlas.dim {
-        crate::players::draw(s, host, draw, view);
+        players::draw(s, host, draw, view);
     }
     if let (Some((here, at)), Some([yaw, _])) = (player_at(host), host.local_rotation()) {
         let at = [at[0], at[2]];
@@ -845,7 +1080,63 @@ pub fn draw(s: &mut Session, host: &dyn ClientHost, draw: &mut dyn DrawContext, 
             line(&format!("{}: {x} {z}", dimension_name(host, across)), 15.0);
         }
     }
-    line(&tr(host, "map_hint"), h - BAR - 14.0);
+    let over_picture = inside(buttons(host, [w, h])[PICTURE].0, mouse);
+    line(&tr(host, if over_picture { "map_picture_hint" } else { "map_hint" }), h - BAR - 14.0);
+    if let Some(card) = player_card(s, host) {
+        let [x, y, wide, _] = card.area;
+        draw.fill(card.area, 0xE0141A20);
+        for (i, text) in card.lines.iter().enumerate() {
+            let room = wide - if i == 0 { 22.0 } else { 8.0 };
+            let text = crate::ui::fit(draw, text, room);
+            draw.text(&text, [x + 4.0, y + 4.0 + 11.0 * i as f32], if i == 0 { 0xFFFFFFFF } else { 0xFFA8B4C0 }, true);
+        }
+        for (_, r, label, on) in card.buttons {
+            let label = crate::ui::fit(draw, &label, r[2] - 4.0);
+            let _ = draw.widget_button(r, &Text::literal(label), on, on && inside(r, mouse));
+        }
+    }
+    // The game draws its own layers, where messages show otherwise, under the map.
+    if let Some((text, until)) = &s.toast
+        && host.millis() < *until
+    {
+        let text = crate::ui::fit(draw, text, w - 16.0);
+        let width = draw.text_width(&text);
+        draw.fill([(w - width) / 2.0 - 4.0, h - BAR - 32.0, width + 8.0, 13.0], 0xE0141A20);
+        draw.text(&text, [(w - width) / 2.0, h - BAR - 29.0], 0xFFFFFFFF, true);
+    }
+}
+fn player_card(s: &Session, host: &dyn ClientHost) -> Option<players::Card> {
+    let screen = s.screen.as_ref()?;
+    players::card(s, host, screen.player?, screen.follow, screen.view.size[0])
+}
+/// A click on the card of a player; false beside it.
+fn press_card(s: &mut Session, host: &dyn ClientHost, mouse: [f32; 2], button: i32) -> bool {
+    let Some(card) = player_card(s, host).filter(|card| inside(card.area, mouse)) else { return false };
+    let hit = card.buttons.into_iter().find(|(_, r, _, on)| *on && button == 0 && inside(*r, mouse));
+    let Some((deed, ..)) = hit else { return true };
+    match deed {
+        Deed::Waypoint => {
+            let (atlas, layer) = looked_at(s);
+            let found = s.screen.as_ref().and_then(|screen| screen.player).and_then(|uuid| players::find(s, uuid));
+            let (Some(o), Some((dim, me))) = (found, player_at(host)) else { return true };
+            let [x, z] = o.at.map(|v| v.floor() as i32);
+            let y = o.y.or_else(|| atlas.height(x, z, layer)).unwrap_or(me[1].floor() as i32);
+            // The `~` stays in the name of a place that is not exact.
+            let name = clean_name(&players::label(o));
+            s.ui = Some(Ui::new_waypoint(s, &name, dim, [x, y, z]).over_map());
+        }
+        Deed::Follow => {
+            if let Some(screen) = &mut s.screen {
+                screen.follow = !screen.follow;
+            }
+        }
+        Deed::Close => {
+            if let Some(screen) = &mut s.screen {
+                (screen.player, screen.follow) = (None, false);
+            }
+        }
+    }
+    true
 }
 fn marker(host: &dyn ClientHost, draw: &mut dyn DrawContext, p: &Waypoint, at: [f32; 2], name: bool) {
     let [x, y] = [at[0] - ICON / 2.0, at[1] - ICON / 2.0];
@@ -880,12 +1171,19 @@ pub fn pressed(s: &mut Session, host: &dyn ClientHost, mouse: [f32; 2], button: 
         }
         return;
     }
+    if press_card(s, host, mouse, button) {
+        return;
+    }
     let (dim, layer) = (looked_at(s).0.dim.clone(), looked_at(s).1);
     let own = s.atlas.dim.clone();
     let Some(screen) = &mut s.screen else { return };
     let view = screen.view;
     if mouse[1] >= view.size[1] {
         let hit = buttons(host, [view.size[0], view.size[1] + BAR]).iter().position(|(r, _)| inside(*r, mouse));
+        if hit == Some(PICTURE) && button <= 1 {
+            s.shot = Some(if button == 0 { Shot::Seen } else { Shot::Whole });
+            return;
+        }
         match hit.filter(|_| button == 0) {
             Some(0) => {
                 if let Some((_, at)) = player_at(host) {
@@ -893,6 +1191,7 @@ pub fn pressed(s: &mut Session, host: &dyn ClientHost, mouse: [f32; 2], button: 
                     let here = [at[0], at[2]];
                     screen.view.center = map::through_portal(&own, &dim, here).filter(|_| dim != own).unwrap_or(here);
                     screen.layer = None;
+                    screen.follow = false;
                     if dim != own {
                         screen.wanted = Some(own);
                     }
@@ -901,7 +1200,7 @@ pub fn pressed(s: &mut Session, host: &dyn ClientHost, mouse: [f32; 2], button: 
             Some(1) => s.ui = Some(Ui::list()),
             // Settings change on the tick, which may write them.
             Some(2) => s.flip_corner = true,
-            Some(3) => s.screen = None,
+            Some(4) => s.screen = None,
             _ => {}
         }
         return;
@@ -916,7 +1215,7 @@ pub fn pressed(s: &mut Session, host: &dyn ClientHost, mouse: [f32; 2], button: 
         let known = looked_at(s).0.height(x, z, layer);
         let y = known.unwrap_or(if dim == own { at[1].floor() as i32 } else { 64 });
         if in_world(x) && in_world(z) {
-            s.ui = Some(Ui::new_waypoint(s, host, dim, [x, y, z]).over_map());
+            s.ui = Some(Ui::new_waypoint(s, &tr(host, "new_waypoint"), dim, [x, y, z]).over_map());
         }
     }
 }
@@ -925,6 +1224,7 @@ pub fn dragged(s: &mut Session, mouse: [f32; 2]) {
     let Some(from) = screen.pressed else { return };
     screen.moved |= (0..2).any(|a| (mouse[a] - from[a]).abs() > 2.0);
     if screen.moved {
+        screen.follow = false;
         let zoom = screen.view.zoom;
         for (center, (to, from)) in screen.view.center.iter_mut().zip(mouse.iter().zip(screen.last)) {
             *center = (*center - (to - from) as f64 / zoom).clamp(-3e7, 3e7);
@@ -932,13 +1232,22 @@ pub fn dragged(s: &mut Session, mouse: [f32; 2]) {
         screen.last = mouse;
     }
 }
-/// A click that did not drag opens the waypoint under it.
+/// A click that did not drag opens the card of the player or the waypoint under it.
 pub fn released(s: &mut Session, mouse: [f32; 2], button: i32) {
     let Some(screen) = &mut s.screen else { return };
     if button != 0 || screen.pressed.take().is_none() || screen.moved {
         return;
     }
     let view = screen.view;
+    (screen.player, screen.follow) = (None, false);
+    if looked_at(s).0.dim == s.atlas.dim
+        && let Some(uuid) = players::hovered(s, view, mouse)
+    {
+        if let Some(screen) = &mut s.screen {
+            screen.player = Some(uuid);
+        }
+        return;
+    }
     let hit = hovered(s, &view, mouse).and_then(|id| s.store.waypoint(id)).cloned();
     if let Some(w) = hit {
         s.ui = Some(Ui::waypoint(w).over_map());

@@ -1,6 +1,6 @@
 //! Other players on the maps: the ones this client is shown, and the ones the server puts on the
 //! locator bar. Nothing is asked of the server; who it hides stays hidden.
-use crate::{Session, player_at};
+use crate::{Session, player_at, tr};
 use mod_api::*;
 use std::collections::HashMap;
 
@@ -12,14 +12,22 @@ const HEAD: f32 = 10.0;
 /// Room at the map's edge for a head, and for its name and the lines of text above and below.
 const EDGE: [f32; 2] = [HEAD, 34.0];
 
+/// How well the place of a player is known.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Known {
+    Exact,
+    Chunk,
+    Direction,
+}
+
 pub struct Other {
-    uuid: u128,
+    pub uuid: u128,
     name: String,
-    at: [f64; 2],
+    pub at: [f64; 2],
+    pub y: Option<i32>,
     /// Where they look, in degrees; only known of a player in sight.
     yaw: Option<f32>,
-    /// The server told only the chunk or the direction.
-    rough: bool,
+    pub known: Known,
     rgb: u32,
     skin: String,
     hat: bool,
@@ -80,7 +88,8 @@ fn read(host: &dyn ClientHost) -> Option<Vec<Other>> {
             name: names.get(&uuid).cloned().or_else(|| entity.name(host)).unwrap_or_default(),
             at: [at[0], at[2]],
             yaw: entity.rotation(host).map(|r| r[0]).filter(|yaw| yaw.is_finite()),
-            rough: false,
+            y: Some(at[1].floor() as i32),
+            known: Known::Exact,
             rgb: color_of(uuid),
             skin: skin.skin,
             hat: skin.show_hat,
@@ -91,12 +100,12 @@ fn read(host: &dyn ClientHost) -> Option<Vec<Other>> {
         if let (Some(o), Some(rgb)) = (others.iter_mut().find(|o| o.uuid == uuid), w.color) {
             o.rgb = rgb & 0xFFFFFF;
         }
-        let (at, rough) = match w.target {
-            ClientWaypointTarget::Block(p) => ([p.x as f64 + 0.5, p.z as f64 + 0.5], false),
-            ClientWaypointTarget::Chunk(c) => (c.map(|v| v as f64 * 16.0 + 8.0), true),
+        let (at, y, known) = match w.target {
+            ClientWaypointTarget::Block(p) => ([p.x as f64 + 0.5, p.z as f64 + 0.5], Some(p.y), Known::Exact),
+            ClientWaypointTarget::Chunk(c) => (c.map(|v| v as f64 * 16.0 + 8.0), None, Known::Chunk),
             ClientWaypointTarget::Azimuth(angle) if angle.is_finite() => {
                 let to = direction(angle);
-                ([me[0] + to[0] * FAR, me[2] + to[1] * FAR], true)
+                ([me[0] + to[0] * FAR, me[2] + to[1] * FAR], None, Known::Direction)
             }
             _ => continue,
         };
@@ -105,8 +114,9 @@ fn read(host: &dyn ClientHost) -> Option<Vec<Other>> {
             uuid,
             name: names.get(&uuid).cloned().unwrap_or_default(),
             at,
+            y,
             yaw: None,
-            rough,
+            known,
             rgb: w.color.map_or_else(|| color_of(uuid), |c| c & 0xFFFFFF),
             skin: skin.skin,
             hat: skin.show_hat,
@@ -128,8 +138,56 @@ fn now<'a>(s: &'a mut Session, host: &dyn ClientHost) -> &'a [Other] {
     }
     &s.players.others
 }
-fn label(o: &Other) -> String {
-    format!("{}{}", if o.rough { "~" } else { "" }, o.name)
+pub fn label(o: &Other) -> String {
+    format!("{}{}", if o.known == Known::Exact { "" } else { "~" }, o.name)
+}
+/// The player, as last read for the maps.
+pub fn find(s: &Session, uuid: u128) -> Option<&Other> {
+    s.players.others.iter().find(|o| o.uuid == uuid)
+}
+/// The player whose head is under the cursor.
+pub fn hovered(s: &Session, view: crate::map::View, mouse: [f32; 2]) -> Option<u128> {
+    let over = |o: &&Other| {
+        let at = view.to_edge(view.to_screen(o.at), EDGE);
+        (0..2).all(|a| (at[a] - mouse[a]).abs() <= HEAD / 2.0 + 1.0)
+    };
+    // The nearest are drawn last, on top.
+    s.players.others.iter().rev().find(over).map(|o| o.uuid)
+}
+
+/// A button of the card of a clicked player.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Deed {
+    Waypoint,
+    Follow,
+    Close,
+}
+pub struct Card {
+    pub area: [f32; 4],
+    pub lines: Vec<String>,
+    pub buttons: Vec<(Deed, [f32; 4], String, bool)>,
+}
+/// The card of a clicked player, at the right edge of a map `width` wide.
+pub fn card(s: &Session, host: &dyn ClientHost, uuid: u128, follows: bool, width: f32) -> Option<Card> {
+    let o = find(s, uuid)?;
+    let mut lines = vec![label(o)];
+    match o.known {
+        Known::Exact => lines.push([Some(o.at[0].floor() as i32), o.y, Some(o.at[1].floor() as i32)]
+            .into_iter().flatten().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")),
+        Known::Chunk => lines.push(tr(host, "player_chunk")),
+        Known::Direction => lines.push(tr(host, "player_direction")),
+    }
+    let (wide, left, top) = (172.0, width - 176.0, 25.0);
+    let under = top + 6.0 + 11.0 * lines.len() as f32;
+    // A direction is no place.
+    let place = o.known != Known::Direction;
+    let half = (wide - 8.0) / 2.0;
+    let buttons = vec![
+        (Deed::Waypoint, [left + 3.0, under, half, 18.0], tr(host, "player_waypoint"), place),
+        (Deed::Follow, [left + 5.0 + half, under, half, 18.0], tr(host, if follows { "player_leave" } else { "player_follow" }), place),
+        (Deed::Close, [left + wide - 15.0, top + 2.0, 13.0, 13.0], "x".to_string(), true),
+    ];
+    Some(Card { area: [left, top, wide, under - top + 21.0], lines, buttons })
 }
 
 pub fn corner_markers(s: &mut Session, host: &dyn ClientHost, markers: &mut Vec<MinimapMarker>, most: usize) {

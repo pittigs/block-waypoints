@@ -1,15 +1,21 @@
 //! Block Waypoints: waypoints made of one or many blocks, highlighted in the world, with labels,
-//! icons and folders, and a map that remembers where the player was. Everything stays on the client.
+//! icons and folders, and a map that remembers where the player was. Everything stays on the
+//! client but a waypoint the player shares.
 //! `rules.rs` holds the waypoints' rules, `ui.rs` their screen, `map.rs` the map's rules and
 //! `atlas.rs` its recording and screen, `players.rs` the other players on it, `worlds.rs`
-//! whose files are whose; the hooks here only connect them to the game.
+//! whose files are whose, `picture.rs` the map as a file, `labels.rs` where labels go in the
+//! world, `share.rs` waypoints in chat; the hooks here only connect them to the game.
 mod atlas;
+mod labels;
 mod map;
+mod picture;
 mod players;
 mod rules;
+mod share;
 mod ui;
 mod worlds;
 
+use mod_api::text::{TextClick, TextStyle};
 use mod_api::*;
 use rules::*;
 use std::collections::HashMap;
@@ -51,6 +57,14 @@ pub struct Session {
     /// The map screen; `ui` lies over it when both are open.
     screen: Option<atlas::Screen>,
     flip_corner: bool,
+    /// The picture that was asked for, and the one in the making.
+    shot: Option<atlas::Shot>,
+    shooting: Option<atlas::Shooting>,
+    /// The waypoint to send to chat.
+    share: Option<u32>,
+    offers: share::Offers,
+    /// An offer that was clicked in chat; its form opens next.
+    taken: Option<share::Offer>,
     paint: Option<Paint>,
     held: bool,
     items: Vec<Item>,
@@ -136,6 +150,7 @@ fn open_session(host: &dyn ClientHost, identity: String) -> Session {
     Session {
         identity, store, locked, dirty: false, undo: Vec::new(), ui: None, paint: None, held: false,
         atlas: atlas::Atlas::default(), players: players::Players::default(), screen: None, flip_corner: false,
+        shot: None, shooting: None, share: None, offers: share::Offers::default(), taken: None,
         items, shapes: HashMap::new(), toast,
     }
 }
@@ -257,6 +272,8 @@ impl Hooks for Mod {
             let _ = r.register_setting(SettingSpec::range(key, label(key), min, max, step, default));
         }
         let _ = r.register_setting(SettingSpec::toggle("map_save", label("map_save"), true));
+        // It shows caves nobody has been in, so the player has to choose it.
+        let _ = r.register_setting(SettingSpec::toggle("caves", label("caves"), false));
         for key in ["corner", "corner_round", "corner_turn", "corner_names"] {
             let _ = r.register_setting(SettingSpec::toggle(key, label(key), false));
         }
@@ -275,7 +292,8 @@ impl Hooks for Mod {
         while host.consume_click(ID, "create") {}
         let identity = host.local_player().and_then(|_| world_identity(host));
         let own_screen = host.mod_screen() == Some(ID);
-        let (mut open, mut close, mut flip) = (false, false, false);
+        let (mut open, mut close, mut flip, mut shut) = (false, false, false, false);
+        let mut line = None;
         if toggle {
             let on = host.setting_bool("show").unwrap_or(true);
             host.set_setting(ID, "show", if on { "false" } else { "true" });
@@ -320,7 +338,12 @@ impl Hooks for Mod {
             } else {
                 s.ui = None;
                 atlas::leave_screen(s, host);
-                if list {
+                if s.taken.is_some() && host.current_screen().is_some() {
+                    // The chat it was clicked in goes first.
+                    shut = true;
+                } else if let Some(offer) = s.taken.take() {
+                    s.ui = Some(Ui::new_waypoint(s, &offer.name, offer.dim, offer.pos));
+                } else if list {
                     s.ui = Some(Ui::list());
                 } else if map {
                     s.screen = player_at(host).map(|(_, at)| atlas::Screen::new(at));
@@ -329,11 +352,24 @@ impl Hooks for Mod {
             }
             atlas::tick(s, host);
             flip = std::mem::take(&mut s.flip_corner);
+            if let Some(w) = s.share.take().and_then(|id| s.store.waypoint(id)) {
+                line = Some(share::line(w));
+            }
         }
         // Outside the lock: a screen change fires hooks.
         if flip {
             let on = host.setting_bool("corner").unwrap_or(false);
             host.set_setting(ID, "corner", if on { "false" } else { "true" });
+        }
+        if let Some(line) = line
+            && !line.is_some_and(|line| host.send_chat(&line).is_ok())
+            && let Ok(mut state) = STATE.lock()
+            && let Some(s) = state.as_mut()
+        {
+            s.toast = Some((tr(host, "share_failed"), host.millis() + 2 * TOAST_MS));
+        }
+        if shut {
+            host.close_screen();
         }
         if close {
             host.mod_screen_close(ID);
@@ -341,6 +377,40 @@ impl Hooks for Mod {
         if open {
             host.mod_screen_open(ID);
         }
+    }
+
+    /// A line that shares a waypoint gets a button; the line itself stays as it is.
+    fn client_chat_received(&self, host: &mut dyn ClientHost, event: &mut ClientChatReceivedEvent<'_>) -> Flow {
+        let own = host.local_player().and_then(|p| p.entity().known_uuid(host));
+        if event.overlay || (event.sender != 0 && own == Some(event.sender)) {
+            return Flow::Continue;
+        }
+        let text = match event.player_message {
+            Some(m) if m.filter != ChatFilter::PassThrough => return Flow::Continue,
+            Some(m) => m.unsigned_content.as_ref().map_or_else(|| m.body.clone(), Text::plain),
+            None => event.message.plain(),
+        };
+        let Some(offer) = share::read(&text) else { return Flow::Continue };
+        let Ok(mut state) = STATE.lock() else { return Flow::Continue };
+        let Some(s) = state.as_mut() else { return Flow::Continue };
+        let mut style = TextStyle::default();
+        style.color = Some("aqua".into());
+        style.click = Some(TextClick::RunCommand(s.offers.add(offer)));
+        style.hover = Some(TextHover::Text(Box::new(Text::literal(tr(host, "share_take_hint")))));
+        let button = Text::literal(format!(" [{}]", tr(host, "share_take"))).with_style(style);
+        *event.message = Text::literal("").append(std::mem::take(event.message)).append(button);
+        Flow::Continue
+    }
+    /// The button's click. The form that opens asks before anything is kept.
+    fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
+        let Ok(mut state) = STATE.lock() else { return Flow::Continue };
+        let Some(s) = state.as_mut() else { return Flow::Continue };
+        let Some(found) = s.offers.find(event.command) else { return Flow::Continue };
+        if found.is_none() {
+            s.toast = Some((tr(host, "share_gone"), host.millis() + 2 * TOAST_MS));
+        }
+        s.taken = found;
+        Flow::Cancel
     }
 
     /// Single player's server runs in the same game, so a client mod hears it.
@@ -460,28 +530,58 @@ impl Hooks for Mod {
             .map(|w| (distance(w.anchor(), at), w))
             .filter(|(d, _)| range <= 0.0 || *d <= range)
             .collect();
-        shown.sort_by(|a, b| b.0.total_cmp(&a.0));
+        shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let side = 14.0 * size;
+        // Text, colour and scale of each waypoint's lines, the nearest waypoint first.
+        type Line = (String, u32, f32);
+        let mut lines: Vec<(&Waypoint, Vec<Line>)> = Vec::new();
+        let mut places = Vec::new();
         for (d, p) in shown {
             let Some([nx, ny, _]) = host.project(p.anchor()) else { continue };
             if nx.abs() > 1.1 || ny.abs() > 1.1 {
                 continue;
             }
-            let (x, y) = ((nx + 1.0) / 2.0 * w, (1.0 - ny) / 2.0 * h);
-            let side = 14.0 * size;
-            ui::icon(host, draw, &p.icon, p.color, [x - side / 2.0, y - side / 2.0], side);
-            let mut top = y + side / 2.0 + 2.0;
-            let mut line = |draw: &mut dyn DrawContext, text: &str, color: u32, scale: f32| {
-                let width = draw.text_width(text) * scale;
-                draw.fill([x - width / 2.0 - 2.0, top - 1.0, width + 4.0, 9.0 * scale + 1.0], 0x60000000);
-                draw.text_scaled(text, [x - width / 2.0, top], color, true, scale);
-                top += 9.0 * scale + 1.0;
-            };
+            let mut own = Vec::new();
             if names {
-                line(draw, &p.name, 0xFF000000 | p.color, size);
+                own.push((p.name.clone(), 0xFF000000 | p.color, size));
             }
             if far {
-                line(draw, &distance_text(d), 0xFFFFFFFF, size * 0.8);
+                own.push((distance_text(d), 0xFFFFFFFF, size * 0.8));
             }
+            // The last line may also get the number of labels hidden under it.
+            let room = |i: usize| if i + 1 == own.len() { draw.text_width(" +99") } else { 0.0 };
+            let wide = own.iter().enumerate()
+                .map(|(i, (text, _, scale))| (draw.text_width(text) + room(i)) * scale + 4.0)
+                .fold(0.0, f32::max);
+            let high = own.iter().map(|(_, _, scale)| 9.0 * scale + 1.0).sum();
+            places.push(labels::Label { at: [(nx + 1.0) / 2.0 * w, (1.0 - ny) / 2.0 * h], icon: side, text: [wide, high] });
+            lines.push((p, own));
+        }
+        let layout = labels::place(&places, [w / 2.0, h / 2.0]);
+        let icon = |draw: &mut dyn DrawContext, i: usize| {
+            let at = places[i].at.map(|v| v - side / 2.0);
+            ui::icon(host, draw, &lines[i].0.icon, lines[i].0.color, at, side);
+        };
+        let text = |draw: &mut dyn DrawContext, i: usize| {
+            let Some([left, mut top]) = layout.texts[i] else { return };
+            for (k, (text, color, scale)) in lines[i].1.iter().enumerate() {
+                let more = if k + 1 == lines[i].1.len() && layout.more[i] > 0 { format!(" +{}", layout.more[i]) } else { String::new() };
+                let own = draw.text_width(text) * scale;
+                let width = own + draw.text_width(&more) * scale;
+                let x = left + (places[i].text[0] - width) / 2.0;
+                draw.fill([x - 2.0, top, width + 4.0, 9.0 * scale + 1.0], 0x60000000);
+                draw.text_scaled(text, [x, top + 1.0], *color, true, *scale);
+                draw.text_scaled(&more, [x + own, top + 1.0], 0xFFFFFF80, true, *scale);
+                top += 9.0 * scale + 1.0;
+            }
+        };
+        // The far ones first, all texts over all icons, and the one looked at over everything.
+        let others = || (0..places.len()).rev().filter(|i| Some(*i) != layout.focus);
+        others().for_each(|i| icon(draw, i));
+        others().for_each(|i| text(draw, i));
+        if let Some(i) = layout.focus {
+            icon(draw, i);
+            text(draw, i);
         }
     }
 
