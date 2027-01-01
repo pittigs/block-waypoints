@@ -22,8 +22,12 @@ jobs:
       - id: pin
         name: Read the Horizon build and Rust version of the mod
         run: |
-          echo "commit=$(sed -nE 's/^sdk = "([0-9a-f]{40})"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
-          echo "rust=$(sed -nE 's/^toolchain = "([0-9.]+) .*/\1/p' horizon-mod.toml)" >> "$GITHUB_OUTPUT"
+          commit=$(sed -nE 's/^sdk = "([0-9a-f]{40})"$/\1/p' Cargo.toml)
+          rust=$(sed -nE 's/^toolchain = "([0-9.]+) .*/\1/p' horizon-mod.toml)
+          [ -n "$commit" ] || { echo "::error file=Cargo.toml::No Horizon commit found (sdk = ...)"; exit 1; }
+          [ -n "$rust" ] || { echo "::error file=horizon-mod.toml::No Rust version found (toolchain = ...)"; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/horizon-mod
         with:
           commit: ${{ steps.pin.outputs.commit }}

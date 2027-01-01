@@ -66,6 +66,7 @@ jobs:
             exit 0
           fi
           body="Der tägliche Build gegen Horizon \`${COMMIT:0:7}\` ist fehlgeschlagen: $RUN"
+          [ -n "$COMMIT" ] || body="Der tägliche Build ist fehlgeschlagen, bevor die neueste Horizon-Version feststand: $RUN"
           # One issue for as long as it lasts; its text names the last run.
           if [ -n "$open" ]; then
             gh issue edit "$open" --body "$body"
