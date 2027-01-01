@@ -107,8 +107,8 @@ pub struct Atlas {
     layer: i32,
     followed: bool,
     under: map::Under,
-    /// Caves are recorded and shown.
-    caves: bool,
+    /// Layers are recorded and shown here; see `layers_on`.
+    below: bool,
     files: HashSet<Place>,
     loaded: HashMap<Place, Loaded>,
     pictures: HashSet<Place>,
@@ -169,6 +169,15 @@ fn picture_id(at: Place) -> String {
 /// Seen from above, the Nether is only its roof: it is mapped in layers.
 fn layered(dim: &str) -> bool {
     dim == NETHER
+}
+/// Whether a dimension is mapped in layers. They show caves nobody has been in, and some servers
+/// forbid that: on a server the player has to choose the Nether's, and everywhere those of caves.
+fn layers_on(dim: &str, server: bool, nether: bool, caves: bool) -> bool {
+    if layered(dim) { !server || nether } else { caves }
+}
+fn layers_wanted(host: &dyn ClientHost, identity: &str, dim: &str) -> bool {
+    let on = |key| host.setting_bool(key).unwrap_or(false);
+    layers_on(dim, crate::is_server(identity), on("nether"), on("caves"))
 }
 fn world_folder(world: &str) -> String {
     format!("map/{}", world.trim_end_matches(".txt"))
@@ -247,7 +256,7 @@ impl Atlas {
     }
     /// The layers there is a map of, the lowest first.
     fn layers(&self) -> Vec<i32> {
-        if !layered(&self.dim) && !self.caves {
+        if !self.below {
             return vec![SURFACE];
         }
         let mut all: Vec<i32> = self.files.iter().chain(self.loaded.keys()).map(|at| at[2]).collect();
@@ -322,9 +331,11 @@ impl Atlas {
     /// The layer the player's feet are in, or the surface; a new one is recorded from what is loaded.
     fn follow(&mut self, host: &dyn ClientHost, at: [f64; 3], records: bool) {
         let y = at[1].floor() as i32;
-        let layer = if layered(&self.dim) {
-            map::layer_of(y, self.followed.then_some(self.layer))
-        } else if self.caves && records {
+        let layer = if !self.below {
+            SURFACE
+        } else if layered(&self.dim) {
+            map::layer_of(y, (self.followed && self.layer != SURFACE).then_some(self.layer))
+        } else if records {
             let now = under_ground(host, &self.dim, at);
             match self.under.update(now) {
                 true if now => map::layer_of(y, (self.layer != SURFACE).then_some(self.layer)),
@@ -635,8 +646,7 @@ pub fn tick(s: &mut Session, host: &mut dyn ClientHost) {
             screen.dims = dims;
         }
     }
-    let caves = host.setting_bool("caves").unwrap_or(false);
-    s.atlas.caves = caves;
+    s.atlas.below = layers_wanted(host, &s.identity, &dim);
     change_dimension(s, host, at);
     follow_player(s);
     make_picture(s, host);
@@ -682,7 +692,7 @@ pub fn tick(s: &mut Session, host: &mut dyn ClientHost) {
 fn change_dimension(s: &mut Session, host: &mut dyn ClientHost, me: [f64; 3]) {
     let Some(screen) = &mut s.screen else { return };
     if let Some(to) = screen.wanted.take() {
-        show_dimension(screen, &mut s.atlas, host, &file_name(&s.identity), to, me);
+        show_dimension(screen, &mut s.atlas, host, &s.identity, to, me);
     }
     if let Some([x, y, z]) = screen.goal.take() {
         screen.view.center = [x, z];
@@ -691,7 +701,7 @@ fn change_dimension(s: &mut Session, host: &mut dyn ClientHost, me: [f64; 3]) {
         screen.layer = (layer != atlas.layer && atlas.layers().contains(&layer)).then_some(layer);
     }
 }
-fn show_dimension(screen: &mut Screen, own: &mut Atlas, host: &mut dyn ClientHost, world: &str, to: String, me: [f64; 3]) {
+fn show_dimension(screen: &mut Screen, own: &mut Atlas, host: &mut dyn ClientHost, identity: &str, to: String, me: [f64; 3]) {
     let from = screen.other.as_ref().map_or(&own.dim, |o| &o.dim).clone();
     let home = (to == own.dim).then_some([me[0], me[2]]);
     screen.view.center = map::through_portal(&from, &to, screen.view.center).or(home).unwrap_or_default();
@@ -702,8 +712,8 @@ fn show_dimension(screen: &mut Screen, own: &mut Atlas, host: &mut dyn ClientHos
     screen.player = None;
     screen.follow = false;
     if to != own.dim {
-        let mut other = Atlas::open(host, world, &to);
-        other.caves = own.caves;
+        let mut other = Atlas::open(host, &file_name(identity), &to);
+        other.below = layers_wanted(host, identity, &to);
         // The layer most is known of.
         let count = |k: &i32| other.files.iter().filter(|at| at[2] == *k).count();
         if layered(&to) {
@@ -930,7 +940,7 @@ fn top_buttons(s: &Session, host: &dyn ClientHost, width: f32) -> Vec<(Top, [f32
     let more = s.screen.as_ref().is_some_and(|screen| screen.dims.len() > 1);
     add(Top::Dimension, 92.0, dimension_name(host, &atlas.dim), more);
     let layers = atlas.layers();
-    if layered(&atlas.dim) || layers.len() > 1 || layer != SURFACE {
+    if (layered(&atlas.dim) && atlas.below) || layers.len() > 1 || layer != SURFACE {
         let follows = s.screen.as_ref().is_some_and(|screen| screen.layer.is_none() && screen.other.is_none());
         let auto = if follows { format!(" ({})", tr(host, "map_auto")) } else { String::new() };
         add(Top::Higher, 20.0, "+".to_string(), layers.iter().any(|k| *k > layer));
@@ -1050,6 +1060,13 @@ pub fn draw(s: &mut Session, host: &dyn ClientHost, draw: &mut dyn DrawContext, 
         if let Some(place) = place {
             arrow(draw, view.to_screen(place), yaw.to_radians(), color);
         }
+    }
+    let atlas = looked_at(s).0;
+    if layered(&atlas.dim) && !atlas.below {
+        let text = crate::ui::fit(draw, &tr(host, "nether_off"), w - 16.0);
+        let width = draw.text_width(&text);
+        draw.fill([(w - width) / 2.0 - 4.0, 30.0, width + 8.0, 13.0], 0xE0141A20);
+        draw.text(&text, [(w - width) / 2.0, 33.0], 0xFFFFFFFF, true);
     }
     let _ = draw.pop_clip();
 
@@ -1258,5 +1275,26 @@ pub fn wheel(s: &mut Session, mouse: [f32; 2], by: f32) {
         && by != 0.0
     {
         screen.view.zoom_at(mouse, by > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layers_are_chosen_where_a_server_may_forbid_them() {
+        // The Nether: always in the player's own worlds, on a server only when it is turned on.
+        assert!(layers_on(NETHER, false, false, false));
+        assert!(!layers_on(NETHER, true, false, false));
+        assert!(!layers_on(NETHER, true, false, true));
+        assert!(layers_on(NETHER, true, true, false));
+        // Caves: only when they are turned on.
+        for server in [false, true] {
+            for dim in [OVERWORLD, END, "a:b"] {
+                assert!(!layers_on(dim, server, true, false));
+                assert!(layers_on(dim, server, false, true));
+            }
+        }
     }
 }

@@ -112,8 +112,13 @@ fn world_identity(host: &dyn ClientHost) -> Option<String> {
     if server.integrated_local {
         Some(worlds::identity(host, &server.save_folder.or(server.name)?))
     } else {
-        Some(format!("server:{}", server.address?.to_lowercase()))
+        Some(format!("{SERVER}{}", server.address?.to_lowercase()))
     }
+}
+const SERVER: &str = "server:";
+/// Whether that is someone else's world. A world opened to LAN is the host's own.
+fn is_server(identity: &str) -> bool {
+    identity.starts_with(SERVER)
 }
 
 fn open_session(host: &dyn ClientHost, identity: String) -> Session {
@@ -274,6 +279,8 @@ impl Hooks for Mod {
         let _ = r.register_setting(SettingSpec::toggle("map_save", label("map_save"), true));
         // It shows caves nobody has been in, so the player has to choose it.
         let _ = r.register_setting(SettingSpec::toggle("caves", label("caves"), false));
+        // The same goes for the Nether's layers, on servers.
+        let _ = r.register_setting(SettingSpec::toggle("nether", label("nether"), false));
         for key in ["corner", "corner_round", "corner_turn", "corner_names"] {
             let _ = r.register_setting(SettingSpec::toggle(key, label(key), false));
         }

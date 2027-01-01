@@ -89,5 +89,7 @@
   "block_waypoints.picture_large": "The map is too large for a picture",
   "block_waypoints.picture_full": "No room for more pictures: remove old ones from the pictures folder",
   "block_waypoints.picture_failed": "Picture could not be saved",
-  "block_waypoints.setting.caves": "Caves on the map (some servers forbid it)"
+  "block_waypoints.setting.caves": "Caves on the map (some servers forbid it)",
+  "block_waypoints.setting.nether": "Nether map on servers (some forbid it)",
+  "block_waypoints.nether_off": "Nether map: off on servers. Turn it on in the settings."
 }

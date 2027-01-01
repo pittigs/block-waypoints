@@ -89,5 +89,7 @@
   "block_waypoints.picture_large": "Die Karte ist zu groß für ein Bild",
   "block_waypoints.picture_full": "Kein Platz mehr für Bilder: bitte alte aus dem Ordner pictures entfernen",
   "block_waypoints.picture_failed": "Bild konnte nicht gespeichert werden",
-  "block_waypoints.setting.caves": "Höhlen auf der Karte (auf manchen Servern verboten)"
+  "block_waypoints.setting.caves": "Höhlen auf der Karte (auf manchen Servern verboten)",
+  "block_waypoints.setting.nether": "Nether-Karte auf Servern (auf manchen verboten)",
+  "block_waypoints.nether_off": "Nether-Karte: auf Servern aus. Einschalten in den Einstellungen."
 }
