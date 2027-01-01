@@ -43,7 +43,7 @@ Not included: online sharing, importing wWaypoints files.
 - A sneaking player near you still shows; the game does not tell a mod that they sneak.
 - Players a server does not send do not show: invisible ones, spectators, and far ones when its `locator_bar` rule is off. **Multiplayer:** some servers forbid maps, waypoints or showing players. Check the rules of a server first.
 - Labels of waypoints that lie behind each other overlap.
-- Built for Horizon `0342a42` (nightly 2026-12-25, Minecraft 26.4.1). After a Horizon update it may need a rebuild.
+- Built for Horizon `0342a42` (nightly 2026-12-25, Minecraft 26.4.1). After a Horizon update it may need a rebuild; a daily build against the newest nightly opens an issue when that fails.
 
 ## Build
 

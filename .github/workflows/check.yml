@@ -1,0 +1,42 @@
+name: Check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # A pull request from this repository is checked by its push already.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: pin
+        name: Read the Horizon build and Rust version of the mod
+        run: |
+          echo "commit=$(sed -nE 's/^sdk = "([0-9a-f]{40})"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+          echo "rust=$(sed -nE 's/^toolchain = "([0-9.]+) .*/\1/p' horizon-mod.toml)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/horizon-mod
+        with:
+          commit: ${{ steps.pin.outputs.commit }}
+          rust: ${{ steps.pin.outputs.rust }}
+      # First: it also fetches the mod API the other steps need.
+      - name: Build
+        run: cargo horizon-mod build --wasm
+      - name: Tests
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: block_waypoints
+          path: target/horizon-mod/block_waypoints.hmod
+          if-no-files-found: error
