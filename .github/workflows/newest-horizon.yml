@@ -1,0 +1,75 @@
+name: Newest Horizon
+
+on:
+  schedule:
+    # Horizon's nightly is out by eight in the morning, UTC.
+    - cron: "23 11 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: newest-horizon
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      commit: ${{ steps.newest.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: newest
+        name: Find the newest nightly and its Rust version
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/sdk.json" https://github.com/horizon-rust/horizon/releases/download/nightly/sdk.json
+          commit=$(jq -er .build.commit "$RUNNER_TEMP/sdk.json")
+          rust=$(jq -er .toolchain.rust "$RUNNER_TEMP/sdk.json")
+          [[ "$commit" =~ ^[0-9a-f]{40}$ && "$rust" =~ ^[0-9.]+$ ]]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/horizon-mod
+        with:
+          commit: ${{ steps.newest.outputs.commit }}
+          rust: ${{ steps.newest.outputs.rust }}
+      - name: Move the mod to that build
+        env:
+          COMMIT: ${{ steps.newest.outputs.commit }}
+        run: cargo horizon-mod update --horizon "$COMMIT"
+      - name: Build
+        run: cargo horizon-mod build --wasm
+      - name: Tests
+        run: cargo test
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  report:
+    needs: build
+    if: always() && needs.build.result != 'cancelled' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITLE: Mod baut nicht mit der neuesten Horizon-Version
+      COMMIT: ${{ needs.build.outputs.commit }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open, update or close the issue
+        env:
+          RESULT: ${{ needs.build.result }}
+        run: |
+          open=$(gh issue list --state open --author "app/github-actions" --json number,title --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')
+          if [ "$RESULT" = success ]; then
+            [ -z "$open" ] || gh issue close "$open" --comment "Mit Horizon \`${COMMIT:0:7}\` baut die Mod wieder: $RUN"
+            exit 0
+          fi
+          body="Der tägliche Build gegen Horizon \`${COMMIT:0:7}\` ist fehlgeschlagen: $RUN"
+          [ -n "$COMMIT" ] || body="Der tägliche Build ist fehlgeschlagen, bevor die neueste Horizon-Version feststand: $RUN"
+          # One issue for as long as it lasts; its text names the last run.
+          if [ -n "$open" ]; then
+            gh issue edit "$open" --body "$body"
+          else
+            gh issue create --title "$TITLE" --body "$body"
+          fi

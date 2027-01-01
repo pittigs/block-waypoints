@@ -1,0 +1,37 @@
+name: cargo horizon-mod
+description: Installs Rust and the `cargo horizon-mod` of one Horizon build.
+inputs:
+  commit:
+    description: The Horizon commit the tool is taken from.
+    required: true
+  rust:
+    description: The Rust version, the one the mod's wasm is built with.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Rust
+      shell: bash
+      env:
+        RUST: ${{ inputs.rust }}
+      run: |
+        rustup toolchain install "$RUST" --profile minimal --component clippy --target wasm32-unknown-unknown
+        rustup default "$RUST"
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cargo/bin/cargo-horizon-mod
+        key: horizon-mod-${{ runner.os }}-${{ inputs.rust }}-${{ inputs.commit }}
+    - name: Build cargo horizon-mod
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        COMMIT: ${{ inputs.commit }}
+      # The archive of one commit: git would fetch the whole history.
+      run: |
+        [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+        source="$RUNNER_TEMP/horizon"
+        mkdir -p "$source"
+        curl -sSfL --retry 3 "https://codeload.github.com/horizon-rust/horizon/tar.gz/$COMMIT" | tar -xz --strip-components=1 -C "$source"
+        cargo install --locked --path "$source/crates/cargo-horizon-mod"
+        rm -rf "$source"
