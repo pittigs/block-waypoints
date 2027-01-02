@@ -1,7 +1,7 @@
 //! Which waypoints and map belong to the open single player world. The game names a world only by
 //! its folder, and a new world can get the folder name of a deleted one; so an index beside the
 //! files tells whose they are, by the world's seed.
-use crate::rules::file_name;
+use crate::rules::{clean_name, file_name};
 use mod_api::*;
 use std::sync::Mutex;
 
@@ -76,9 +76,106 @@ fn choose(first: &str, index: &str, seed: i64, new: bool, old: bool) -> (String,
     (name.unwrap_or(base), false)
 }
 
+pub const MAX_WORLD_NAME: usize = 24;
+const MAX_WORLDS: usize = 50;
+
+/// The worlds behind one server address. A client is not told which of a server's worlds it is in,
+/// so the player names them; the first has no name and keeps the files of the address itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Behind {
+    address: String,
+    now: String,
+    names: Vec<String>,
+}
+static BEHIND: Mutex<Option<Behind>> = Mutex::new(None);
+
+impl Behind {
+    fn parse(address: &str, text: &str) -> Self {
+        let mut all = Self { address: address.to_string(), ..Self::default() };
+        for line in text.lines() {
+            match line.split_once('\t') {
+                Some(("now", name)) => all.now = name.to_string(),
+                Some(("world", name)) if all.names.len() < MAX_WORLDS => all.names.push(name.to_string()),
+                _ => {}
+            }
+        }
+        if !all.names.contains(&all.now) {
+            all.now.clear();
+        }
+        all
+    }
+    fn text(&self) -> String {
+        let names: String = self.names.iter().map(|name| format!("world\t{name}\n")).collect();
+        format!("now\t{}\n{names}", self.now)
+    }
+    /// Goes to a world, a new one when none has that name; false when there is no room for one.
+    fn choose(&mut self, name: &str) -> bool {
+        let name: String = clean_name(name).chars().take(MAX_WORLD_NAME).collect::<String>().trim().into();
+        if !name.is_empty() && !self.names.contains(&name) {
+            if self.names.len() >= MAX_WORLDS {
+                return false;
+            }
+            self.names.push(name.clone());
+        }
+        self.now = name;
+        true
+    }
+    fn identity(&self) -> String {
+        let world = if self.now.is_empty() { String::new() } else { format!("#{}", self.now) };
+        format!("{}{}{world}", crate::SERVER, self.address)
+    }
+    fn path(&self) -> Option<ConfigPath> {
+        let file = file_name(&format!("{}{}", crate::SERVER, self.address));
+        ConfigPath::new(&format!("{}.behind", file.trim_end_matches(".txt"))).ok()
+    }
+}
+/// The name the files of the chosen world behind `address` go by.
+pub fn server_identity(host: &dyn ClientHost, address: &str) -> String {
+    let fresh = || Behind { address: address.to_string(), ..Behind::default() };
+    let Ok(mut behind) = BEHIND.lock() else { return fresh().identity() };
+    match &*behind {
+        Some(known) if known.address == address => known.identity(),
+        _ => {
+            let text = fresh().path().and_then(|path| host.data_files().read(&path).ok());
+            let found = Behind::parse(address, &String::from_utf8_lossy(&text.unwrap_or_default()));
+            behind.insert(found).identity()
+        }
+    }
+}
+/// The chosen world and the names of all; empty for the first.
+pub fn behind_server() -> (String, Vec<String>) {
+    BEHIND.lock().ok().and_then(|b| b.as_ref().map(|b| (b.now.clone(), b.names.clone()))).unwrap_or_default()
+}
+/// Goes to another world of the server; false when that can't be kept.
+pub fn choose_behind(host: &dyn ClientHost, name: &str) -> bool {
+    let Ok(mut behind) = BEHIND.lock() else { return false };
+    let Some(known) = behind.as_mut() else { return false };
+    let mut next = known.clone();
+    let kept = next.choose(name) && next.path().is_some_and(|path| host.data_files().write(&path, next.text().as_bytes()).is_ok());
+    if kept {
+        *known = next;
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worlds_behind_a_server_are_kept_apart() {
+        let mut all = Behind::parse("a.b", "");
+        // What was there before keeps its files.
+        assert_eq!(all.identity(), "server:a.b");
+        assert!(all.choose(" Survival\t"));
+        assert_eq!(all.identity(), "server:a.b#Survival");
+        assert_eq!(Behind::parse("a.b", &all.text()), all);
+        assert!(all.choose("Lobby") && all.choose("Survival") && all.choose(""));
+        assert_eq!((all.identity().as_str(), all.names.len()), ("server:a.b", 2));
+        assert_eq!(Behind::parse("a.b", "now\tgone\nrubbish").now, "");
+        (0..60).for_each(|i| { all.choose(&format!("w{i}")); });
+        assert_eq!(all.names.len(), MAX_WORLDS);
+    }
 
     /// Opens a world and keeps what the index would hold.
     fn open(index: &mut String, seed: i64, new: bool, old: bool) -> String {

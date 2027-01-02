@@ -63,6 +63,11 @@ pub fn through_portal(from: &str, to: &str, at: [f64; 2]) -> Option<[f64; 2]> {
     }
 }
 
+/// The length of a way through `points`, in blocks.
+pub fn length(points: &[[f64; 2]]) -> f64 {
+    points.windows(2).map(|p| (p[0][0] - p[1][0]).hypot(p[0][1] - p[1][1])).sum()
+}
+
 pub fn region_of(x: i32, z: i32) -> [i32; 2] {
     [x.div_euclid(SIDE as i32), z.div_euclid(SIDE as i32)]
 }
@@ -344,6 +349,12 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_way_is_as_long_as_its_parts() {
+        assert_eq!(length(&[[0.0, 0.0], [3.0, 4.0], [3.0, -6.0]]), 15.0);
+        assert_eq!(length(&[[7.0, 7.0]]), 0.0);
+    }
 
     fn terrain() -> Region {
         let mut r = Region::new();

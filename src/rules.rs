@@ -15,6 +15,54 @@ pub const PALETTE: [u32; 12] = [
     0xB97A4B, 0xFFFFFF, 0x888888,
 ];
 
+/// Where a waypoint, or what a folder holds, shows; the later ones show less.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sight {
+    #[default]
+    All,
+    /// On the maps, not in the world.
+    Map,
+    Off,
+}
+impl Sight {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Map,
+            Self::Map => Self::Off,
+            Self::Off => Self::All,
+        }
+    }
+    /// 0 and 1 are what files had before there was `Map`; an older version shows what it doesn't know.
+    fn code(self) -> char {
+        match self {
+            Self::All => '0',
+            Self::Off => '1',
+            Self::Map => '2',
+        }
+    }
+    fn parse(s: &str) -> Self {
+        match s.trim_end_matches(TARGET) {
+            "1" => Self::Off,
+            "2" => Self::Map,
+            _ => Self::All,
+        }
+    }
+}
+/// Follows the sight of the waypoint that is the target, where an older version reads over it.
+const TARGET: char = 't';
+
+/// The order of the waypoints within the list and its folders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sort {
+    Made,
+    Near,
+    Name,
+    New,
+}
+impl Sort {
+    pub const ALL: [Self; 4] = [Self::Made, Self::Near, Self::Name, Self::New];
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Waypoint {
     pub id: u32,
@@ -26,7 +74,7 @@ pub struct Waypoint {
     pub color: u32,
     /// An item id, or empty for a plain coloured marker.
     pub icon: String,
-    pub hidden: bool,
+    pub sight: Sight,
     pub folder: Option<u32>,
     pub death: bool,
 }
@@ -50,6 +98,13 @@ impl Waypoint {
             (lo[2] as f64 + hi[2] as f64 + 1.0) / 2.0,
         ]
     }
+    /// Whether feet at `at` are within `reach` blocks of it, with more room above and below.
+    pub fn reached(&self, at: [f64; 3], reach: f64) -> bool {
+        self.blocks.iter().any(|b| {
+            let [x, y, z] = std::array::from_fn(|a| b[a] as f64 + 0.5 - at[a]);
+            x.hypot(z) <= reach && y.abs() <= reach * 2.0
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,7 +112,7 @@ pub struct Folder {
     pub id: u32,
     pub name: String,
     pub parent: Option<u32>,
-    pub hidden: bool,
+    pub sight: Sight,
     pub collapsed: bool,
 }
 
@@ -67,6 +122,10 @@ pub struct Store {
     pub folders: Vec<Folder>,
     pub waypoints: Vec<Waypoint>,
     pub last_death: Option<(String, Pos)>,
+    /// The waypoint the player is on the way to: it always shows.
+    pub target: Option<u32>,
+    /// Only this one shows, until the world is left; not saved.
+    pub solo: Option<u32>,
 }
 
 /// One line of the waypoint list.
@@ -93,20 +152,75 @@ impl Store {
     pub fn waypoint_mut(&mut self, id: u32) -> Option<&mut Waypoint> {
         self.waypoints.iter_mut().find(|w| w.id == id)
     }
-    /// Shown in the world: neither it nor a folder around it is hidden.
-    pub fn visible(&self, w: &Waypoint) -> bool {
-        if w.hidden {
-            return false;
-        }
-        let mut at = w.folder;
+    pub fn target(&self) -> Option<&Waypoint> {
+        self.target.and_then(|id| self.waypoint(id))
+    }
+    pub fn solo(&self) -> Option<&Waypoint> {
+        self.solo.and_then(|id| self.waypoint(id))
+    }
+    /// Its own sight, or that of a folder around it when that shows less.
+    fn sight(&self, w: &Waypoint) -> Sight {
+        let (mut sight, mut at) = (w.sight, w.folder);
         for _ in 0..2 {
             let Some(folder) = at.and_then(|id| self.folder(id)) else { break };
-            if folder.hidden {
-                return false;
-            }
+            sight = sight.max(folder.sight);
             at = folder.parent;
         }
-        true
+        sight
+    }
+    fn shows(&self, w: &Waypoint, most: Sight) -> bool {
+        self.target == Some(w.id) || self.solo().map_or_else(|| self.sight(w) <= most, |one| one.id == w.id)
+    }
+    /// Shown in the world.
+    pub fn visible(&self, w: &Waypoint) -> bool {
+        self.shows(w, Sight::All)
+    }
+    pub fn on_map(&self, w: &Waypoint) -> bool {
+        self.shows(w, Sight::Map)
+    }
+    /// Takes a waypoint out of sight, whatever kept it there.
+    pub fn hide(&mut self, id: u32) {
+        self.target = self.target.filter(|t| *t != id);
+        self.solo = self.solo.filter(|t| *t != id);
+        if let Some(w) = self.waypoint_mut(id) {
+            w.sight = Sight::Off;
+        }
+    }
+    /// Goes back to `old`. What is no change to the waypoints stays: a death that came later, so
+    /// it isn't added again, the target and the only one shown.
+    pub fn restore(&mut self, old: Store) {
+        let now = std::mem::replace(self, old);
+        self.last_death = now.last_death;
+        self.target = now.target;
+        self.solo = now.solo;
+    }
+
+    /// These do one thing to several waypoints.
+    pub fn move_all(&mut self, ids: &HashSet<u32>, folder: Option<u32>) {
+        self.waypoints.iter_mut().filter(|w| ids.contains(&w.id)).for_each(|w| w.folder = folder);
+    }
+    pub fn color_all(&mut self, ids: &HashSet<u32>, color: u32) {
+        self.waypoints.iter_mut().filter(|w| ids.contains(&w.id)).for_each(|w| w.color = color);
+    }
+    pub fn remove_all(&mut self, ids: &HashSet<u32>) {
+        self.waypoints.retain(|w| !ids.contains(&w.id));
+    }
+    /// They go on to the next sight together; from different ones, all of them show.
+    pub fn next_sight_all(&mut self, ids: &HashSet<u32>) {
+        let mut all: Vec<&mut Waypoint> = self.waypoints.iter_mut().filter(|w| ids.contains(&w.id)).collect();
+        let Some(first) = all.first().map(|w| w.sight) else { return };
+        let to = if all.iter().all(|w| w.sight == first) { first.next() } else { Sight::All };
+        all.iter_mut().for_each(|w| w.sight = to);
+    }
+    /// The waypoints in a folder and the folders in it.
+    pub fn inside(&self, folder: u32) -> HashSet<u32> {
+        let in_it = |id: u32| id == folder || self.folder(id).is_some_and(|f| f.parent == Some(folder));
+        self.waypoints.iter().filter(|w| w.folder.is_some_and(in_it)).map(|w| w.id).collect()
+    }
+    /// Every folder with its depth, as the list has them.
+    pub fn folder_tree(&self) -> Vec<(u32, usize)> {
+        let under = |parent: Option<u32>| self.folders.iter().filter(move |f| f.parent == parent);
+        under(None).flat_map(|f| std::iter::once((f.id, 0)).chain(under(Some(f.id)).map(|f| (f.id, 1)))).collect()
     }
     /// The visible waypoint that holds this block.
     pub fn at(&self, dim: &str, pos: Pos) -> Option<u32> {
@@ -126,13 +240,14 @@ impl Store {
         }
         (2..).map(|i| format!("{name} {i}")).find(|n| !taken(n)).unwrap_or_default()
     }
-    /// False when the store is full.
+    /// None when the store is full. What is new is seen, also when only one was shown.
     pub fn add(&mut self, mut w: Waypoint) -> Option<u32> {
         if self.waypoints.len() >= MAX_WAYPOINTS || w.blocks.is_empty() {
             return None;
         }
         w.id = self.new_id();
         let id = w.id;
+        self.solo = None;
         self.waypoints.push(w);
         Some(id)
     }
@@ -197,34 +312,48 @@ impl Store {
             blocks: vec![pos],
             color: 0xFF5555,
             icon: "minecraft:skeleton_skull".into(),
-            hidden: false,
+            sight: Sight::All,
             folder: None,
             death: true,
         })
         .is_some()
     }
     /// The list as shown: folders first, then loose waypoints. A search lists every match flat.
-    pub fn rows(&self, search: &str) -> Vec<Row> {
+    pub fn rows(&self, search: &str, sort: Sort, here: Option<&(String, [f64; 3])>) -> Vec<Row> {
         let search = search.trim().to_lowercase();
         if !search.is_empty() {
             let hit = |w: &&Waypoint| w.name.to_lowercase().contains(&search);
-            return self.waypoints.iter().filter(hit).map(|w| Row::Waypoint(w.id, 0)).collect();
+            return self.sorted(sort, here).into_iter().filter(hit).map(|w| Row::Waypoint(w.id, 0)).collect();
         }
         let mut rows = Vec::new();
-        self.push_level(None, 0, &mut rows);
+        self.push_level(&self.sorted(sort, here), None, 0, &mut rows);
         rows
     }
-    fn push_level(&self, parent: Option<u32>, depth: usize, rows: &mut Vec<Row>) {
+    fn sorted(&self, sort: Sort, here: Option<&(String, [f64; 3])>) -> Vec<&Waypoint> {
+        let mut all: Vec<&Waypoint> = self.waypoints.iter().collect();
+        match (sort, here) {
+            (Sort::Made, _) | (Sort::Near, None) => {}
+            (Sort::New, _) => all.reverse(),
+            (Sort::Name, _) => all.sort_by_cached_key(|w| w.name.to_lowercase()),
+            (Sort::Near, Some((dim, at))) => {
+                // Whole blocks are enough; other dimensions come last.
+                let far = |w: &Waypoint| w.anchor().iter().zip(at).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt() as u64;
+                all.sort_by_cached_key(|w| if w.dim == *dim { far(w) } else { u64::MAX });
+            }
+        }
+        all
+    }
+    fn push_level(&self, all: &[&Waypoint], parent: Option<u32>, depth: usize, rows: &mut Vec<Row>) {
         if depth > 2 {
             return;
         }
         for f in self.folders.iter().filter(|f| f.parent == parent) {
             rows.push(Row::Folder(f.id, depth));
             if !f.collapsed {
-                self.push_level(Some(f.id), depth + 1, rows);
+                self.push_level(all, Some(f.id), depth + 1, rows);
             }
         }
-        for w in self.waypoints.iter().filter(|w| w.folder == parent) {
+        for w in all.iter().filter(|w| w.folder == parent) {
             rows.push(Row::Waypoint(w.id, depth));
         }
     }
@@ -238,15 +367,16 @@ impl Store {
         for f in &self.folders {
             out += &format!(
                 "folder\t{}\t{}\t{}\t{}\t{}\n",
-                f.id, opt(f.parent), f.hidden as u8, f.collapsed as u8, escape(&f.name)
+                f.id, opt(f.parent), f.sight.code(), f.collapsed as u8, escape(&f.name)
             );
         }
         for w in &self.waypoints {
             let blocks: Vec<String> =
                 w.blocks.iter().map(|b| format!("{},{},{}", b[0], b[1], b[2])).collect();
+            let target = if self.target == Some(w.id) { TARGET.to_string() } else { String::new() };
             out += &format!(
-                "waypoint\t{}\t{}\t{}\t{}\t{:06X}\t{}\t{}\t{}\t{}\n",
-                w.id, opt(w.folder), w.hidden as u8, w.death as u8, w.color,
+                "waypoint\t{}\t{}\t{}{target}\t{}\t{:06X}\t{}\t{}\t{}\t{}\n",
+                w.id, opt(w.folder), w.sight.code(), w.death as u8, w.color,
                 escape(&w.icon), escape(&w.dim), escape(&w.name), blocks.join(" ")
             );
         }
@@ -276,14 +406,14 @@ impl Store {
                 self.last_death =
                     Some((unescape(dim), [x.parse().ok()?, y.parse().ok()?, z.parse().ok()?]));
             }
-            ["folder", id, parent, hidden, collapsed, name] => self.folders.push(Folder {
+            ["folder", id, parent, sight, collapsed, name] => self.folders.push(Folder {
                 id: id.parse().ok()?,
                 parent: opt(parent)?,
-                hidden: hidden == "1",
+                sight: Sight::parse(sight),
                 collapsed: collapsed == "1",
                 name: clean_name(&unescape(name)),
             }),
-            ["waypoint", id, folder, hidden, death, color, icon, dim, name, blocks] => {
+            ["waypoint", id, folder, sight, death, color, icon, dim, name, blocks] => {
                 let mut list = Vec::new();
                 for b in blocks.split(' ').take(MAX_BLOCKS) {
                     list.push(parse_pos(b)?);
@@ -291,12 +421,18 @@ impl Store {
                 if self.waypoints.len() >= MAX_WAYPOINTS {
                     return None;
                 }
+                let id = id.parse().ok()?;
+                let color = parse_color(color)?;
+                let folder = opt(folder)?;
+                if sight.ends_with(TARGET) {
+                    self.target = Some(id);
+                }
                 self.waypoints.push(Waypoint {
-                    id: id.parse().ok()?,
-                    folder: opt(folder)?,
-                    hidden: hidden == "1",
+                    id,
+                    folder,
+                    sight: Sight::parse(sight),
                     death: death == "1",
-                    color: parse_color(color)?,
+                    color,
                     icon: unescape(icon),
                     dim: unescape(dim),
                     name: clean_name(&unescape(name)),
@@ -325,6 +461,16 @@ impl Store {
     }
 }
 
+/// A place typed as `x z` or `x y z`, with spaces or commas between: its x, its y when it has one, its z.
+pub fn parse_place(s: &str) -> Option<(i32, Option<i32>, i32)> {
+    let parts = s.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty());
+    let numbers: Option<Vec<i32>> = parts.map(|p| p.parse().ok().filter(|v| in_world(*v))).collect();
+    match numbers?[..] {
+        [x, z] => Some((x, None, z)),
+        [x, y, z] => Some((x, Some(y), z)),
+        _ => None,
+    }
+}
 fn parse_pos(s: &str) -> Option<Pos> {
     let mut it = s.split(',').map(|v| v.parse::<i32>().ok());
     let pos = [it.next()??, it.next()??, it.next()??];
@@ -475,11 +621,11 @@ mod tests {
     fn wp(name: &str, blocks: &[Pos]) -> Waypoint {
         Waypoint {
             id: 0, name: name.into(), dim: "minecraft:overworld".into(), blocks: blocks.to_vec(),
-            color: 0x55FFFF, icon: "minecraft:chest".into(), hidden: false, folder: None, death: false,
+            color: 0x55FFFF, icon: "minecraft:chest".into(), sight: Sight::All, folder: None, death: false,
         }
     }
     fn folder(id: u32, parent: Option<u32>) -> Folder {
-        Folder { id, name: format!("f{id}"), parent, hidden: false, collapsed: false }
+        Folder { id, name: format!("f{id}"), parent, sight: Sight::All, collapsed: false }
     }
 
     #[test]
@@ -521,6 +667,9 @@ mod tests {
         w.folder = Some(2);
         s.add(w).unwrap();
         s.record_death("minecraft:the_nether", [5, 6, 7], "Death", true);
+        s.waypoints[0].sight = Sight::Map;
+        s.folders[1].sight = Sight::Off;
+        s.target = Some(s.waypoints[1].id);
         let (mut back, bad) = Store::load(&s.save()).unwrap();
         assert_eq!(bad, 0);
         // Control characters are cleaned from names on the way in.
@@ -547,7 +696,7 @@ mod tests {
         w.folder = Some(2);
         let id = s.add(w).unwrap();
         assert!(s.visible(s.waypoint(id).unwrap()));
-        s.folders[0].hidden = true;
+        s.folders[0].sight = Sight::Off;
         assert!(!s.visible(s.waypoint(id).unwrap()));
         assert_eq!(s.at("minecraft:overworld", [0, 0, 0]), None);
     }
@@ -595,11 +744,91 @@ mod tests {
         a.folder = Some(1);
         let a = s.add(a).unwrap();
         let b = s.add(wp("Mine", &[[0, 0, 0]])).unwrap();
-        assert_eq!(s.rows(""), vec![Row::Folder(1, 0), Row::Waypoint(a, 1), Row::Waypoint(b, 0)]);
+        assert_eq!(s.rows("", Sort::Made, None), vec![Row::Folder(1, 0), Row::Waypoint(a, 1), Row::Waypoint(b, 0)]);
         s.folders[0].collapsed = true;
-        assert_eq!(s.rows("").len(), 2);
-        assert_eq!(s.rows("bas"), vec![Row::Waypoint(a, 0)]);
+        assert_eq!(s.rows("", Sort::Made, None).len(), 2);
+        assert_eq!(s.rows("bas", Sort::Made, None), vec![Row::Waypoint(a, 0)]);
         assert_eq!(s.free_name("Base"), "Base 2");
+    }
+    #[test]
+    fn sorts_within_folders() {
+        let mut s = Store { folders: vec![folder(1, None)], next_id: 1, ..Store::default() };
+        let mut add = |name: &str, x: i32, dim: &str, folder: Option<u32>| {
+            s.add(Waypoint { dim: dim.into(), folder, ..wp(name, &[[x, 0, 0]]) }).unwrap()
+        };
+        let (b, c, a, nether) = (add("b", 9, "o", None), add("C", 1, "o", None), add("a", 50, "o", Some(1)), add("d", 0, "n", None));
+        let here = Some(("o".to_string(), [0.0; 3]));
+        let ids = |sort| -> Vec<u32> {
+            s.rows("", sort, here.as_ref()).iter().map(|r| match r { Row::Folder(id, _) | Row::Waypoint(id, _) => *id }).collect()
+        };
+        assert_eq!(ids(Sort::Made), [1, a, b, c, nether]);
+        assert_eq!(ids(Sort::Name), [1, a, b, c, nether]);
+        assert_eq!(ids(Sort::Near), [1, a, c, b, nether]);
+        assert_eq!(ids(Sort::New), [1, a, nether, c, b]);
+    }
+    #[test]
+    fn map_only_target_and_solo_decide_what_shows() {
+        let mut s = Store::default();
+        let a = s.add(wp("A", &[[0, 0, 0]])).unwrap();
+        let b = s.add(wp("B", &[[1, 0, 0]])).unwrap();
+        let sees = |s: &Store, id| s.waypoint(id).map(|w| (s.visible(w), s.on_map(w))).unwrap();
+        s.waypoint_mut(a).unwrap().sight = Sight::Map;
+        assert_eq!((sees(&s, a), sees(&s, b)), ((false, true), (true, true)));
+        s.solo = Some(a);
+        assert_eq!((sees(&s, a), sees(&s, b)), ((true, true), (false, false)));
+        s.target = Some(b);
+        assert_eq!(sees(&s, b), (true, true));
+        s.hide(b);
+        assert_eq!((s.target, sees(&s, b)), (None, (false, false)));
+        // One that is gone hides nothing, and a new one is seen.
+        s.erase(a, [0, 0, 0]);
+        s.hide(99);
+        let c = s.add(wp("C", &[[2, 0, 0]])).unwrap();
+        assert_eq!((s.solo, sees(&s, c)), (None, (true, true)));
+    }
+    #[test]
+    fn undo_keeps_the_target_and_the_last_death() {
+        let mut s = Store::default();
+        let a = s.add(wp("A", &[[0, 0, 0]])).unwrap();
+        let old = s.clone();
+        s.target = Some(a);
+        s.record_death("d", [0, 0, 0], "Death", false);
+        s.waypoints.clear();
+        s.restore(old);
+        assert_eq!((s.target().map(|w| w.id), s.waypoints.len()), (Some(a), 1));
+        assert!(!s.record_death("d", [0, 0, 0], "Death", true));
+    }
+    #[test]
+    fn several_change_together() {
+        let mut s = Store { folders: vec![folder(1, None), folder(2, Some(1)), folder(3, None)], next_id: 3, ..Store::default() };
+        let ids: Vec<u32> = (0..3).map(|x| s.add(wp("A", &[[x, 0, 0]])).unwrap()).collect();
+        let two: HashSet<u32> = ids[..2].iter().copied().collect();
+        s.move_all(&two, Some(2));
+        assert_eq!((s.inside(1), s.inside(3).len()), (two.clone(), 0));
+        assert_eq!(s.folder_tree(), [(1, 0), (2, 1), (3, 0)]);
+        s.waypoint_mut(ids[0]).unwrap().sight = Sight::Off;
+        s.next_sight_all(&two);
+        assert!(s.waypoints.iter().all(|w| w.sight == Sight::All));
+        s.next_sight_all(&two);
+        assert_eq!(s.waypoints.iter().map(|w| w.sight).collect::<Vec<_>>(), [Sight::Map, Sight::Map, Sight::All]);
+        s.color_all(&two, 1);
+        s.remove_all(&two);
+        assert_eq!(s.waypoints.iter().map(|w| (w.id, w.color)).collect::<Vec<_>>(), [(ids[2], 0x55FFFF)]);
+    }
+    #[test]
+    fn a_waypoint_is_reached_at_any_of_its_blocks() {
+        let w = wp("A", &[[0, 64, 0], [20, 64, 0]]);
+        assert!(w.reached([22.0, 60.0, 1.0], 4.0));
+        assert!(!w.reached([10.0, 64.0, 0.0], 4.0));
+        assert!(!w.reached([0.0, 90.0, 0.0], 4.0));
+    }
+    #[test]
+    fn reads_typed_places() {
+        assert_eq!(parse_place(" 10, -20 "), Some((10, None, -20)));
+        assert_eq!(parse_place("1 64 3"), Some((1, Some(64), 3)));
+        for bad in ["", "1", "1 2 3 4", "a 2", "1 30000001"] {
+            assert_eq!(parse_place(bad), None, "{bad}");
+        }
     }
     #[test]
     fn worlds_get_their_own_portable_file() {
