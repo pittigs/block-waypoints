@@ -325,7 +325,9 @@ impl Ui {
                 }
             }
             Action::Color(c) => {
-                if ui.picking.take().is_some() {
+                // A form's folder list can be open above its own colours.
+                if ui.picking == Some(Pick::Color) {
+                    ui.picking = None;
                     return Self::change(s, |store, ids| store.color_all(ids, c));
                 }
                 if let Some(field) = ui.fields.get(4).and_then(|id| ui.widgets.text_field_mut(*id)) {
