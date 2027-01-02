@@ -30,12 +30,13 @@ Waypoints made of blocks, and a map that remembers where you were, for [Horizon]
 - **Picture** saves what the map shows as a PNG, a right click the whole map of that dimension and layer, without waypoints and players. It opens the folder; the files are in `pictures`. Maps of more than 32 million blocks get fewer details.
 - The buttons at the left of the world map: **search** for a waypoint or coordinates like `100 -200` (also Ctrl+F), **measure** a way, which also tells its length in the Nether, and **map storage**, which shows what each world's map takes and deletes it. Waypoints stay.
 - On servers a fourth button names the **worlds behind the address**, like a lobby and a survival world. Each has its own map and waypoints. The server does not tell which one you are in, so switch yourself; what you had before is in the main world.
+- Came to the same server by **another address** and the map is empty? There, open that fourth button, then **Link addresses**, and choose the address that has your map, or type it. Both then share one map and its waypoints; what you had under the other address is added. Nothing is deleted: end the link there and the address has its own again.
 - Corner map: off at first. Turn it on with the button on the world map; corner, size, zoom, shape, turning and names are in the settings.
 - Other players can show on both maps (off at first, turn it on in the settings): with their head on the world map, as a named dot on the corner map. Players near you are exact; farther ones come from the server's locator bar, and `~` marks those of whom it tells only the chunk or the direction. Click a player on the world map to set a waypoint there or to let the map follow them.
 - Show/hide everything: a key without a default; set it in the mod's settings.
 - After you respawn, a waypoint marks where you died. A setting removes it when you get there.
 
-Waypoints and the map are kept per world or server in `horizon-mod-data/block_waypoints/`; the map is its `map` folder.
+Waypoints and the map are kept per world or server address in `horizon-mod-data/block_waypoints/`; the map is its `map` folder.
 
 ## Compared with wWaypoints
 

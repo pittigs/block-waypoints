@@ -23,6 +23,8 @@ const MUTED: u32 = 0xFFA8B4C0;
 pub const SORTS: [&str; 4] = ["sort_made", "sort_near", "sort_name", "sort_new"];
 const ROW_H: f32 = 22.0;
 const CELL: f32 = 20.0;
+/// The longest a server's name can be, and a port.
+const MAX_ADDRESS: usize = 260;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
@@ -54,6 +56,11 @@ enum Action {
     /// Deletes a world's map; the first click only asks.
     Clear(String),
     World(String),
+    /// Goes to the page that links addresses.
+    Addresses,
+    /// Links another address; the first click only asks.
+    Link(String),
+    Unlink,
     Save,
     Delete,
     /// To everyone in chat; the first click only asks.
@@ -71,6 +78,8 @@ enum Page {
     Storage,
     /// The worlds behind the server's address.
     Worlds,
+    /// The server's other addresses.
+    Link,
 }
 
 /// What the chosen waypoints get next, over the list.
@@ -93,7 +102,7 @@ pub struct Ui {
     error: Option<&'static str>,
     /// Share was clicked once.
     sure: bool,
-    /// The map whose delete was clicked once.
+    /// The map whose delete was clicked once, or the address to link.
     doomed: Option<String>,
     picking: Option<Pick>,
     /// The chosen waypoints, while several are being chosen.
@@ -184,6 +193,17 @@ impl Ui {
     pub fn worlds() -> Self {
         Self::form(Page::Worlds, &[("", crate::worlds::MAX_WORLD_NAME)]).over_map()
     }
+    pub fn link(s: &mut Session) -> Self {
+        // Reading it is the tick's.
+        s.known = None;
+        Self::form(Page::Link, &[("", MAX_ADDRESS)]).over_map()
+    }
+    pub fn is_link(&self) -> bool {
+        matches!(self.page, Page::Link)
+    }
+    pub fn fail(&mut self, error: &'static str) {
+        self.error = Some(error);
+    }
     pub fn over_map(mut self) -> Self {
         self.over_map = true;
         self
@@ -262,6 +282,10 @@ impl Ui {
         ui.error = None;
         let sure = std::mem::take(&mut ui.sure);
         let doomed = ui.doomed.take();
+        let action = match action {
+            Action::Save if ui.is_link() => Action::Link(ui.value(0).trim().to_lowercase()),
+            action => action,
+        };
         match action {
             Action::OnMap(id) => {
                 if let Some(w) = s.store.waypoint(id).cloned() {
@@ -402,6 +426,16 @@ impl Ui {
             }
             // Another world is another file, which the tick opens.
             Action::World(name) => s.world = Some(name),
+            Action::Addresses => s.ui = Some(Self::link(s)),
+            Action::Link(address) => {
+                if s.joining.is_some() || crate::worlds::linked().is_some() {
+                } else if address.is_empty() || doomed.as_ref() == Some(&address) {
+                    s.link = Some(address);
+                } else {
+                    ui.doomed = Some(address);
+                }
+            }
+            Action::Unlink => s.unlink = true,
             Action::Save => Self::save(s),
             Action::Delete => {
                 let (waypoint, folder) = match &ui.page {
@@ -448,7 +482,7 @@ impl Ui {
             return;
         }
         match &ui.page {
-            Page::List | Page::Find | Page::Storage => return,
+            Page::List | Page::Find | Page::Storage | Page::Link => return,
             Page::Worlds => {
                 s.world = Some(name);
                 return;
@@ -527,6 +561,7 @@ impl Ui {
             Page::Find => ui.draw_find(s, host, draw, mouse, inner),
             Page::Storage => ui.draw_storage(s, host, draw, mouse, inner),
             Page::Worlds => ui.draw_worlds(host, draw, mouse, inner),
+            Page::Link => ui.draw_link(s, host, draw, mouse, inner),
         }
         let _ = ui.widgets.draw(draw, host, mouse);
         s.ui = Some(ui);
@@ -831,7 +866,47 @@ impl Ui {
             (0, label, String::new(), name == now, (name != now).then_some(Action::World(name)))
         }).collect();
         self.lines(draw, mouse, [x, y + 54.0, w, h - 54.0 - 26.0], rows);
-        self.buttons(draw, mouse, area, vec![(tr(host, "back"), true, Action::Back)]);
+        self.buttons(draw, mouse, area, vec![(tr(host, "link"), true, Action::Addresses), (tr(host, "back"), true, Action::Back)]);
+    }
+
+    fn draw_link(&mut self, s: &Session, host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2], area: Rect) {
+        let [x, y, w, h] = area;
+        self.title(host, draw, area, &tr(host, "link"));
+        let back = (tr(host, "back"), true, Action::Back);
+        if let Some((by, to)) = crate::worlds::linked() {
+            self.place(0, [-1000.0, -1000.0, 1.0, 1.0]);
+            let text = tr(host, "link_on").replace("%a", &by).replace("%b", &to);
+            for (i, text) in [text, tr(host, "link_end_hint")].iter().enumerate() {
+                draw.text(&fit(draw, text, w), [x, y + 18.0 + i as f32 * 12.0], MUTED, true);
+            }
+            return self.buttons(draw, mouse, area, vec![(tr(host, "link_end"), true, Action::Unlink), back]);
+        }
+        let (texts, color) = match &self.doomed {
+            Some(address) => ([tr(host, "link_sure").replace("%s", address), tr(host, "link_sure_hint")], 0xFFFFD070),
+            None => ([tr(host, "link_hint"), tr(host, "link_hint_2")], MUTED),
+        };
+        for (i, text) in texts.iter().enumerate() {
+            draw.text(&fit(draw, text, w), [x, y + 13.0 + i as f32 * 10.0], color, true);
+        }
+        self.place(0, [x, y + 37.0, w - 96.0, 18.0]);
+        let ready = s.joining.is_none() && !self.value(0).trim().is_empty();
+        let label = fit(draw, &tr(host, "link_do"), 86.0);
+        self.button(draw, mouse, [x + w - 92.0, y + 36.0, 92.0, 20.0], &label, ready, Action::Save);
+        let view = [x, y + 61.0, w, h - 61.0 - 26.0];
+        match &s.known {
+            Some(known) if s.joining.is_none() => {
+                let rows: Vec<Line> = known.iter().map(|one| {
+                    let size = if one.bytes > 0 { size_text(one.bytes) } else { String::new() };
+                    (0, one.address.clone(), size, self.doomed.as_ref() == Some(&one.address), Some(Action::Link(one.address.clone())))
+                }).collect();
+                if rows.is_empty() {
+                    draw.text(&fit(draw, &tr(host, "link_none"), w), [x, view[1] + 6.0], MUTED, true);
+                }
+                self.lines(draw, mouse, view, rows);
+            }
+            _ => draw.text(&tr(host, "storage_works"), [x, view[1] + 6.0], MUTED, true),
+        }
+        self.buttons(draw, mouse, area, vec![back]);
     }
 
     fn folder_button(&mut self, s: &Session, host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2], r: Rect, at: Option<u32>) {
