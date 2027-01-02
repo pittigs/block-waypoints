@@ -18,7 +18,8 @@ mod worlds;
 use mod_api::text::{TextClick, TextStyle};
 use mod_api::*;
 use rules::*;
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use ui::{Ui, distance};
 
@@ -30,6 +31,9 @@ const HIGHLIGHT_RANGE: f64 = 256.0;
 const DRAW_BUDGET: usize = 1500;
 const UNDO: usize = 20;
 const TOAST_MS: u64 = 2500;
+/// Within this many blocks a target is reached, once the player was farther away than `LEFT`.
+const REACHED: f64 = 4.0;
+const LEFT: f64 = 12.0;
 
 struct Paint {
     id: u32,
@@ -57,6 +61,19 @@ pub struct Session {
     /// The map screen; `ui` lies over it when both are open.
     screen: Option<atlas::Screen>,
     flip_corner: bool,
+    /// The list's next order was asked for.
+    next_sort: bool,
+    /// The waypoint at the crosshair in the last frame.
+    focus: Cell<Option<u32>>,
+    /// Waypoints the player was away from, so coming to them counts.
+    left: HashSet<u32>,
+    /// Another world behind the server was chosen.
+    world: Option<String>,
+    /// The map to delete, and the one being deleted.
+    clear: Option<String>,
+    clearing: Option<atlas::Clearing>,
+    /// What the maps take, for the storage screen.
+    stored: Option<Vec<atlas::Stored>>,
     /// The picture that was asked for, and the one in the making.
     shot: Option<atlas::Shot>,
     shooting: Option<atlas::Shooting>,
@@ -112,7 +129,7 @@ fn world_identity(host: &dyn ClientHost) -> Option<String> {
     if server.integrated_local {
         Some(worlds::identity(host, &server.save_folder.or(server.name)?))
     } else {
-        Some(format!("{SERVER}{}", server.address?.to_lowercase()))
+        Some(worlds::server_identity(host, &server.address?.to_lowercase()))
     }
 }
 const SERVER: &str = "server:";
@@ -145,6 +162,11 @@ fn open_session(host: &dyn ClientHost, identity: String) -> Session {
             }
         }
     }
+    if toast.is_none()
+        && let Some((_, name)) = identity.split_once('#').filter(|_| is_server(&identity))
+    {
+        toast = Some((tr(host, "worlds_now").replace("%s", name), host.millis() + TOAST_MS));
+    }
     let items = host
         .item_keys()
         .into_iter()
@@ -155,6 +177,7 @@ fn open_session(host: &dyn ClientHost, identity: String) -> Session {
     Session {
         identity, store, locked, dirty: false, undo: Vec::new(), ui: None, paint: None, held: false,
         atlas: atlas::Atlas::default(), players: players::Players::default(), screen: None, flip_corner: false,
+        next_sort: false, focus: Cell::new(None), left: HashSet::new(), world: None, clear: None, clearing: None, stored: None,
         shot: None, shooting: None, share: None, offers: share::Offers::default(), taken: None,
         items, shapes: HashMap::new(), toast,
     }
@@ -212,7 +235,7 @@ fn press(host: &dyn ClientHost, s: &mut Session) {
     let before = s.store.clone();
     let added = s.store.add(Waypoint {
         id: 0, name: name.clone(), dim, blocks: vec![pos], color: before.next_color(), icon,
-        hidden: false, folder: None, death: false,
+        sight: Sight::All, folder: None, death: false,
     });
     let text = match added {
         Some(id) => {
@@ -250,13 +273,83 @@ fn paint(host: &dyn ClientHost, s: &mut Session) {
     }
 }
 
+/// The hide key: the waypoint at the crosshair, or the one whose block is looked at, goes out of sight.
+fn hide(host: &dyn ClientHost, s: &mut Session) {
+    let at_block = || {
+        let (dim, _) = player_block(host)?;
+        s.store.at(&dim, target(host)?.0)
+    };
+    let found = s.focus.get().or_else(at_block).and_then(|id| s.store.waypoint(id)).map(|w| (w.id, w.name.clone()));
+    let text = match found {
+        Some((id, name)) => {
+            s.remember();
+            s.store.hide(id);
+            tr(host, "hidden_one").replace("%s", &name)
+        }
+        None => tr(host, "hidden_none"),
+    };
+    s.toast = Some((text, host.millis() + TOAST_MS));
+}
+
+/// The target ends where the player comes to it, and so does a death's waypoint when that is wanted.
+fn arrive(host: &dyn ClientHost, s: &mut Session) {
+    let Some((dim, at)) = player_at(host) else { return };
+    let deaths = host.setting_bool("deaths_done").unwrap_or(false);
+    let death = tr(host, "death");
+    // A renamed one is the player's own.
+    let ends = |w: &Waypoint| s.store.target == Some(w.id) || (deaths && w.death && w.name == death);
+    let mut done = Vec::new();
+    for w in s.store.waypoints.iter().filter(|w| ends(w)) {
+        if w.dim != dim || !w.reached(at, LEFT) {
+            s.left.insert(w.id);
+        } else if w.reached(at, REACHED) && s.left.remove(&w.id) {
+            done.push((w.id, w.name.clone(), deaths && w.death && w.name == death));
+        }
+    }
+    for (id, name, remove) in done {
+        if s.store.target == Some(id) {
+            s.store.target = None;
+            s.dirty = true;
+        }
+        if remove {
+            s.remember();
+            s.store.remove_all(&HashSet::from([id]));
+        }
+        s.toast = Some((tr(host, "reached").replace("%s", &name), host.millis() + TOAST_MS));
+    }
+}
+
+/// Of the waypoint the player is on the way to, when it is not in sight: an arrow at the screen's
+/// edge, with its icon and how far it is.
+fn way_to(host: &dyn ClientHost, draw: &mut dyn DrawContext, w: &Waypoint, at: [f64; 3], text: &str) {
+    let Some(camera) = host.camera() else { return };
+    let eye = [camera.position[0], camera.position[1] + camera.eye_height as f64, camera.position[2]];
+    let to = std::array::from_fn(|a| at[a] - eye[a]);
+    // Room for the boss bars above and the hotbar below.
+    let (place, [dx, dy]) = labels::edge(camera.yaw, camera.pitch, to, draw.size(), [26.0, 30.0, 70.0]);
+    for (size, argb) in [(1.0, 0xFF000000), (0.7, 0xFF000000 | w.color)] {
+        let point = |along: f32, side: f32| GuiVertex {
+            pos: [place[0] + dx * (14.0 + along * size) - dy * side * size, place[1] + dy * (14.0 + along * size) + dx * side * size],
+            argb,
+        };
+        draw.triangles(&[[point(7.0, 0.0), point(-4.0, 7.0), point(-4.0, -7.0)]]);
+    }
+    ui::icon(host, draw, &w.icon, w.color, place.map(|v| v - 7.0), 14.0);
+    let width = draw.text_width(text);
+    let x = (place[0] - width / 2.0).clamp(3.0, (draw.size()[0] - width - 3.0).max(3.0));
+    // On the side of the icon where the arrow isn't.
+    let y = if dy > 0.3 { place[1] - 19.0 } else { place[1] + if dy < -0.7 { 9.0 } else { 16.0 } };
+    draw.fill([x - 2.0, y - 1.0, width + 4.0, 10.0], 0x60000000);
+    draw.text(text, [x, y], 0xFFFFFFFF, true);
+}
+
 #[derive(Default)]
 struct Mod;
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
-        for (id, key) in [("create", "key.keyboard.h"), ("list", "key.keyboard.j"), ("map", "key.keyboard.m"), ("toggle", "key.keyboard.unknown")] {
+        for (id, key) in [("create", "key.keyboard.h"), ("list", "key.keyboard.j"), ("map", "key.keyboard.m"), ("hide", "key.keyboard.n"), ("toggle", "key.keyboard.unknown")] {
             r.register_key_mapping(
                 KeyRegistration::new(id, key)
                     .label(&format!("{ID}.key.{id}"))
@@ -276,6 +369,8 @@ impl Hooks for Mod {
         ] {
             let _ = r.register_setting(SettingSpec::range(key, label(key), min, max, step, default));
         }
+        let _ = r.register_setting(SettingSpec::toggle("deaths_done", label("deaths_done"), false));
+        let _ = r.register_setting(SettingSpec::choice("sort", label("sort"), ui::SORTS.map(|key| format!("{ID}.{key}")), 0));
         let _ = r.register_setting(SettingSpec::toggle("map_save", label("map_save"), true));
         // It shows caves nobody has been in, so the player has to choose it.
         let _ = r.register_setting(SettingSpec::toggle("caves", label("caves"), false));
@@ -296,11 +391,12 @@ impl Hooks for Mod {
         let list = host.consume_click(ID, "list");
         let map = host.consume_click(ID, "map");
         let toggle = host.consume_click(ID, "toggle");
+        let hide_one = host.consume_click(ID, "hide");
         while host.consume_click(ID, "create") {}
         let identity = host.local_player().and_then(|_| world_identity(host));
         let own_screen = host.mod_screen() == Some(ID);
         let (mut open, mut close, mut flip, mut shut) = (false, false, false, false);
-        let mut line = None;
+        let (mut line, mut sort) = (None, false);
         if toggle {
             let on = host.setting_bool("show").unwrap_or(true);
             host.set_setting(ID, "show", if on { "false" } else { "true" });
@@ -322,6 +418,11 @@ impl Hooks for Mod {
                 let before = s.store.last_death.clone();
                 s.store.record_death(&dim, [p.x, p.y, p.z], &tr(host, "death"), make);
                 s.dirty |= s.store.last_death != before;
+            }
+
+            arrive(host, s);
+            if hide_one {
+                hide(host, s);
             }
 
             // A held key also clicks through its auto-repeat, so a press is the first of them.
@@ -359,6 +460,12 @@ impl Hooks for Mod {
             }
             atlas::tick(s, host);
             flip = std::mem::take(&mut s.flip_corner);
+            sort = std::mem::take(&mut s.next_sort);
+            if let Some(name) = s.world.take()
+                && !worlds::choose_behind(host, &name)
+            {
+                s.toast = Some((tr(host, "worlds_failed"), host.millis() + 2 * TOAST_MS));
+            }
             if let Some(w) = s.share.take().and_then(|id| s.store.waypoint(id)) {
                 line = Some(share::line(w));
             }
@@ -367,6 +474,10 @@ impl Hooks for Mod {
         if flip {
             let on = host.setting_bool("corner").unwrap_or(false);
             host.set_setting(ID, "corner", if on { "false" } else { "true" });
+        }
+        if sort {
+            let next = (host.setting_choice("sort").unwrap_or(0) + 1) % Sort::ALL.len() as u32;
+            host.set_setting(ID, "sort", &next.to_string());
         }
         if let Some(line) = line
             && !line.is_some_and(|line| host.send_chat(&line).is_ok())
@@ -521,10 +632,29 @@ impl Hooks for Mod {
             let width = draw.text_width(text);
             draw.text(text, [(w - width) / 2.0, h - 72.0], 0xFFFFFFFF, true);
         }
+        s.focus.set(None);
         if !host.setting_bool("show").unwrap_or(true) || s.store.waypoints.is_empty() {
             return;
         }
         let Some((dim, at)) = player_at(host) else { return };
+        // The target in the other dimension shows where a portal to it would be, at the player's height.
+        if let Some((p, [x, z])) = atlas::across(s, &dim) {
+            let place = [x, at[1] + 1.5, z];
+            let text = format!("{} ({})", distance_text((x - at[0]).hypot(z - at[2])), tr(host, "portal"));
+            match host.project(place).filter(|[x, y, _]| x.abs() <= 1.0 && y.abs() <= 1.0) {
+                Some([nx, ny, _]) => {
+                    let [x, y] = [(nx + 1.0) / 2.0 * w, (1.0 - ny) / 2.0 * h];
+                    draw.fill([x - 9.0, y - 9.0, 18.0, 18.0], 0xFFC77DFF);
+                    ui::icon(host, draw, &p.icon, p.color, [x - 7.0, y - 7.0], 14.0);
+                    for (text, color, top) in [(&p.name, 0xFF000000 | p.color, 11.0), (&text, 0xFFFFFFFF, 21.0)] {
+                        let wide = draw.text_width(text);
+                        draw.fill([x - wide / 2.0 - 2.0, y + top - 1.0, wide + 4.0, 10.0], 0x60000000);
+                        draw.text(text, [x - wide / 2.0, y + top], color, true);
+                    }
+                }
+                None => way_to(host, draw, p, place, &text),
+            }
+        }
         let names = host.setting_bool("names").unwrap_or(true);
         let far = host.setting_bool("distance").unwrap_or(true);
         let range = host.setting_f64("range").unwrap_or(0.0);
@@ -535,19 +665,24 @@ impl Hooks for Mod {
             .iter()
             .filter(|w| w.dim == dim && s.store.visible(w))
             .map(|w| (distance(w.anchor(), at), w))
-            .filter(|(d, _)| range <= 0.0 || *d <= range)
+            .filter(|(d, p)| range <= 0.0 || *d <= range || s.store.target == Some(p.id))
             .collect();
-        shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // After the one at the crosshair, the target is the first to get room for its text.
+        let other = |p: &Waypoint| s.store.target != Some(p.id);
+        shown.sort_by(|a, b| other(a.1).cmp(&other(b.1)).then(a.0.total_cmp(&b.0)));
         let side = 14.0 * size;
         // Text, colour and scale of each waypoint's lines, the nearest waypoint first.
         type Line = (String, u32, f32);
         let mut lines: Vec<(&Waypoint, Vec<Line>)> = Vec::new();
         let mut places = Vec::new();
         for (d, p) in shown {
-            let Some([nx, ny, _]) = host.project(p.anchor()) else { continue };
-            if nx.abs() > 1.1 || ny.abs() > 1.1 {
+            let most = if other(p) { 1.1 } else { 1.0 };
+            let Some([nx, ny, _]) = host.project(p.anchor()).filter(|[x, y, _]| x.abs() <= most && y.abs() <= most) else {
+                if !other(p) {
+                    way_to(host, draw, p, p.anchor(), &distance_text(d));
+                }
                 continue;
-            }
+            };
             let mut own = Vec::new();
             if names {
                 own.push((p.name.clone(), 0xFF000000 | p.color, size));
@@ -565,8 +700,12 @@ impl Hooks for Mod {
             lines.push((p, own));
         }
         let layout = labels::place(&places, [w / 2.0, h / 2.0]);
+        s.focus.set(layout.focus.map(|i| lines[i].0.id));
         let icon = |draw: &mut dyn DrawContext, i: usize| {
             let at = places[i].at.map(|v| v - side / 2.0);
+            if !other(lines[i].0) {
+                draw.fill([at[0] - 2.0, at[1] - 2.0, side + 4.0, side + 4.0], ui::TARGET);
+            }
             ui::icon(host, draw, &lines[i].0.icon, lines[i].0.color, at, side);
         };
         let text = |draw: &mut dyn DrawContext, i: usize| {
@@ -635,7 +774,13 @@ impl Hooks for Mod {
     }
     fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
         let mut used = false;
-        let flow = on_screen(host, |s| used = Ui::key(s, host, event.key, event.modifiers));
+        let flow = on_screen(host, |s| {
+            used = Ui::key(s, host, event.key, event.modifiers);
+            if !used && event.key == "key.keyboard.f" && event.modifiers & 2 != 0 {
+                atlas::find(s);
+                used = true;
+            }
+        });
         // Escape on the list is the game's own close.
         if used { flow } else { Flow::Continue }
     }

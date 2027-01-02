@@ -92,7 +92,7 @@ mod tests {
     fn waypoint(name: &str, blocks: &[Pos]) -> Waypoint {
         Waypoint {
             id: 1, name: name.into(), dim: "minecraft:the_nether".into(), blocks: blocks.to_vec(), color: 0,
-            icon: String::new(), hidden: false, folder: None, death: false,
+            icon: String::new(), sight: Sight::All, folder: None, death: false,
         }
     }
 

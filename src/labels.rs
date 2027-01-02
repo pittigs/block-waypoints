@@ -71,6 +71,22 @@ pub fn place(labels: &[Label], middle: [f32; 2]) -> Layout {
     out
 }
 
+/// Where the arrow to something out of sight goes: on a frame `margin` inside the screen of `size`
+/// (left and right, top, bottom), and which way it points. `to` is the way there from the camera.
+pub fn edge(yaw: f32, pitch: f32, to: [f64; 3], size: [f32; 2], margin: [f32; 3]) -> ([f32; 2], [f32; 2]) {
+    let ((ys, yc), (ps, pc)) = ((yaw as f64).to_radians().sin_cos(), (pitch as f64).to_radians().sin_cos());
+    let right = -yc * to[0] - ys * to[2];
+    let up = -ys * ps * to[0] + pc * to[1] + yc * ps * to[2];
+    let ahead = -ys * pc * to[0] - ps * to[1] + yc * pc * to[2];
+    // What is behind is a turn to the side, whatever its height.
+    let right = if ahead < 0.0 { right.hypot(ahead).copysign(right) } else { right };
+    let long = right.hypot(up).max(1e-6);
+    let [x, y] = [(right / long) as f32, (-up / long) as f32];
+    let (half, high) = ((size[0] / 2.0 - margin[0]).max(1.0), (size[1] - margin[1] - margin[2]).max(2.0) / 2.0);
+    let far = (half / x.abs().max(1e-6)).min(high / y.abs().max(1e-6));
+    ([size[0] / 2.0 + x * far, margin[1] + high + y * far], [x, y])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +123,23 @@ mod tests {
         let layout = place(&labels, MIDDLE);
         assert_eq!(layout.focus, Some(11));
         assert_eq!(layout.texts[11], Some([170.0, 113.0]));
+    }
+    #[test]
+    fn the_arrow_points_the_shorter_way() {
+        let size = [400.0, 200.0];
+        let at = |yaw, pitch, to| edge(yaw, pitch, to, size, [20.0, 20.0, 40.0]);
+        let close = |a: [f32; 2], b: [f32; 2]| (0..2).all(|i| (a[i] - b[i]).abs() < 0.1);
+        // Looking south, west is right and east is left.
+        assert!(close(at(0.0, 0.0, [-9.0, 0.0, 0.1]).0, [380.0, 90.0]));
+        assert!(close(at(0.0, 0.0, [9.0, 0.0, 0.1]).0, [20.0, 90.0]));
+        // Looking west, south is left.
+        assert!(close(at(90.0, 0.0, [0.0, 0.0, 9.0]).1, [-1.0, 0.0]));
+        assert!(close(at(0.0, 0.0, [0.0, 50.0, 1.0]).0, [200.0, 20.0]));
+        // Looking straight down, what lies ahead is up.
+        assert!(close(at(0.0, 90.0, [0.0, 0.0, 9.0]).1, [0.0, -1.0]));
+        // What is behind is at the side, also when it is a little lower.
+        assert!(close(at(0.0, 0.0, [0.0, 0.0, -9.0]).1, [1.0, 0.0]));
+        assert!(close(at(0.0, 0.0, [0.001, -0.5, -9.0]).1, [-1.0, 0.05]));
     }
     #[test]
     fn a_label_without_text_takes_no_room() {
