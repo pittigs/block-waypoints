@@ -6,6 +6,7 @@
 //! whose files are whose, `picture.rs` the map as a file, `labels.rs` where labels go in the
 //! world, `share.rs` waypoints in chat; the hooks here only connect them to the game.
 mod atlas;
+mod join;
 mod labels;
 mod map;
 mod picture;
@@ -69,6 +70,12 @@ pub struct Session {
     left: HashSet<u32>,
     /// Another world behind the server was chosen.
     world: Option<String>,
+    /// Another address of this server to link, the link being made, and whether to end one.
+    link: Option<String>,
+    joining: Option<join::Joining>,
+    unlink: bool,
+    /// The servers there is something saved of, for the screen that links them.
+    known: Option<Vec<join::Known>>,
     /// The map to delete, and the one being deleted.
     clear: Option<String>,
     clearing: Option<atlas::Clearing>,
@@ -167,6 +174,12 @@ fn open_session(host: &dyn ClientHost, identity: String) -> Session {
     {
         toast = Some((tr(host, "worlds_now").replace("%s", name), host.millis() + TOAST_MS));
     }
+    if toast.is_none()
+        && is_server(&identity)
+        && let Some((_, to)) = worlds::linked()
+    {
+        toast = Some((tr(host, "link_now").replace("%s", &to), host.millis() + TOAST_MS));
+    }
     let items = host
         .item_keys()
         .into_iter()
@@ -177,7 +190,7 @@ fn open_session(host: &dyn ClientHost, identity: String) -> Session {
     Session {
         identity, store, locked, dirty: false, undo: Vec::new(), ui: None, paint: None, held: false,
         atlas: atlas::Atlas::default(), players: players::Players::default(), screen: None, flip_corner: false,
-        next_sort: false, focus: Cell::new(None), left: HashSet::new(), world: None, clear: None, clearing: None, stored: None,
+        next_sort: false, focus: Cell::new(None), left: HashSet::new(), world: None, link: None, joining: None, unlink: false, known: None, clear: None, clearing: None, stored: None,
         shot: None, shooting: None, share: None, offers: share::Offers::default(), taken: None,
         items, shapes: HashMap::new(), toast,
     }
@@ -458,7 +471,10 @@ impl Hooks for Mod {
                 }
                 open = s.ui.is_some() || s.screen.is_some();
             }
-            atlas::tick(s, host);
+            // While two maps are joined, nothing is recorded: it would miss the one they become.
+            if !join::tick(s, host) {
+                atlas::tick(s, host);
+            }
             flip = std::mem::take(&mut s.flip_corner);
             sort = std::mem::take(&mut s.next_sort);
             if let Some(name) = s.world.take()

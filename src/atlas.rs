@@ -212,7 +212,7 @@ fn dimensions(s: &Session, host: &dyn ClientHost) -> Vec<String> {
     all
 }
 /// Every map file's count and size, over all worlds.
-fn usage(host: &dyn ClientHost) -> (usize, u64) {
+pub fn usage(host: &dyn ClientHost) -> (usize, u64) {
     let (mut count, mut bytes) = (0, 0);
     let mut folders = vec!["map".to_string()];
     while let Some(folder) = folders.pop() {
@@ -234,7 +234,7 @@ pub struct Stored {
     pub bytes: u64,
 }
 /// Every file in a folder and those in it, with its size.
-fn files_in(host: &dyn ClientHost, folder: &str) -> Vec<(String, u64)> {
+pub fn files_in(host: &dyn ClientHost, folder: &str) -> Vec<(String, u64)> {
     let (mut files, mut folders) = (Vec::new(), vec![folder.to_string()]);
     while let Some(folder) = folders.pop() {
         for (name, stat) in entries(host, &folder) {
@@ -245,7 +245,7 @@ fn files_in(host: &dyn ClientHost, folder: &str) -> Vec<(String, u64)> {
     files
 }
 /// The maps of all worlds, the largest first.
-fn stored(host: &dyn ClientHost) -> Vec<Stored> {
+pub fn stored(host: &dyn ClientHost) -> Vec<Stored> {
     let mut all: Vec<Stored> = entries(host, "map").into_iter().map(|(name, _)| {
         let folder = format!("map/{name}");
         let files = files_in(host, &folder);
@@ -300,11 +300,13 @@ fn clear(s: &mut Session, host: &mut dyn ClientHost, at: [f64; 3]) -> bool {
     false
 }
 fn entries(host: &dyn ClientHost, folder: &str) -> Vec<(String, ConfigStat)> {
-    let Ok(path) = ConfigPath::new(folder) else { return Vec::new() };
+    ConfigPath::new(folder).map_or_else(|_| Vec::new(), |path| entries_at(host, &path))
+}
+pub fn entries_at(host: &dyn ClientHost, path: &ConfigPath) -> Vec<(String, ConfigStat)> {
     let mut all: Vec<(String, ConfigStat)> = Vec::new();
     loop {
         let after = all.last().map(|(name, _)| name.clone());
-        match host.data_files().list(&path, after.as_deref(), 1024) {
+        match host.data_files().list(path, after.as_deref(), 1024) {
             Ok(page) if !page.is_empty() => all.extend(page.into_iter().map(|e| (e.name, e.stat))),
             _ => return all,
         }
@@ -1093,7 +1095,7 @@ const PICTURE: usize = 3;
 
 /// The buttons under the map: their place and label.
 fn buttons(host: &dyn ClientHost, size: [f32; 2]) -> [([f32; 4], String); 5] {
-    let on = tr(host, if host.setting_bool("corner").unwrap_or(false) { "on" } else { "off" });
+    let on = tr(host, if host.setting_bool("corner").unwrap_or(false) { "corner_on" } else { "corner_off" });
     let labels = [tr(host, "map_here"), tr(host, "title"), format!("{}: {on}", tr(host, "map_corner")), tr(host, "map_picture"), tr(host, "done")];
     let width = ((size[0] - 8.0) / 5.0).min(110.0);
     let left = (size[0] - 5.0 * width) / 2.0;

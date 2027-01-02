@@ -115,6 +115,17 @@ impl Region {
         self.heights[cell] = height;
         changed
     }
+    /// Takes over what the other has seen and this one hasn't; true when that was something.
+    pub fn fill(&mut self, other: &Region) -> bool {
+        let mut changed = false;
+        for i in 0..CELLS {
+            if self.colors[i] == 0 && other.colors[i] != 0 {
+                (self.colors[i], self.heights[i]) = (other.colors[i], other.heights[i]);
+                changed = true;
+            }
+        }
+        changed
+    }
     /// The height of a floor, None for rock.
     pub fn floor(&self, cell: usize) -> Option<i32> {
         self.height(cell).filter(|_| self.colors[cell] >> 2 != ROCK)
@@ -503,5 +514,17 @@ mod tests {
         let seen = v.regions();
         assert!(seen.len() >= 6 && seen.len() <= 20);
         assert!(seen.contains(&region_of(v.center[0] as i32, v.center[1] as i32)));
+    }
+
+    #[test]
+    fn a_region_takes_only_what_it_has_not_seen() {
+        let (mut a, mut b) = (Region::new(), Region::new());
+        a.set(5, 9, 70);
+        b.set(5, 13, 80);
+        b.set(6, 17, -3);
+        assert!(a.fill(&b));
+        assert_eq!((a.height(5), a.height(6), a.height(7)), (Some(70), Some(-3), None));
+        assert!(!a.fill(&b));
+        assert_eq!(Region::decode(&a.encode()), Some(a));
     }
 }

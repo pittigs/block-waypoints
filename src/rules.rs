@@ -1,6 +1,6 @@
 //! The mod's rules in plain Rust, with no game types: what a waypoint is, how it is saved, and
 //! which faces and edges a group of blocks shows.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub type Pos = [i32; 3];
 
@@ -250,6 +250,34 @@ impl Store {
         self.solo = None;
         self.waypoints.push(w);
         Some(id)
+    }
+    /// Takes over what `other` has and this one doesn't. False when there is no room for all of it;
+    /// then nothing is taken.
+    pub fn join(&mut self, other: &Store) -> bool {
+        let mut next = self.clone();
+        let mut folders = HashMap::new();
+        for f in other.folder_tree().into_iter().filter_map(|(id, _)| other.folder(id)) {
+            let parent = f.parent.and_then(|id| folders.get(&id).copied());
+            let same = next.folders.iter().find(|n| n.name == f.name && n.parent == parent).map(|n| n.id);
+            let id = same.unwrap_or_else(|| {
+                let id = next.new_id();
+                next.folders.push(Folder { id, parent, ..f.clone() });
+                id
+            });
+            folders.insert(f.id, id);
+        }
+        for w in &other.waypoints {
+            let same = next.waypoints.iter().find(|n| n.name == w.name && n.dim == w.dim && n.blocks == w.blocks).map(|n| n.id);
+            let folder = w.folder.and_then(|id| folders.get(&id).copied());
+            let Some(id) = same.or_else(|| next.add(Waypoint { folder, ..w.clone() })) else { return false };
+            if other.target == Some(w.id) && self.target.is_none() {
+                next.target = Some(id);
+            }
+        }
+        // The one joined is the one being played: its death is known already and gets no new waypoint.
+        next.last_death = other.last_death.clone().or(next.last_death);
+        *self = next;
+        true
     }
     /// Adds a block to a group; false when it is there already or the group is full.
     pub fn paint(&mut self, id: u32, pos: Pos) -> bool {
@@ -836,5 +864,41 @@ mod tests {
         assert!(file_name("local:Meine Wält/..").bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)));
         assert_eq!(parse_color("#55ffff"), Some(0x55FFFF));
         assert_eq!(parse_color("+5ffff"), None);
+    }
+
+    #[test]
+    fn stores_are_joined_without_doubles() {
+        let point = |name: &str, x: i32, folder| Waypoint {
+            id: 0, name: name.into(), dim: "d".into(), blocks: vec![[x, 0, 0]], color: 1, icon: String::new(),
+            sight: Sight::Map, folder, death: false,
+        };
+        let folder = |id, name: &str, parent| Folder { id, name: name.into(), parent, sight: Sight::All, collapsed: false };
+        let (mut a, mut b) = (Store::default(), Store::default());
+        a.folders = vec![folder(1, "Farms", None)];
+        a.next_id = 1;
+        a.add(point("Home", 1, None));
+        a.last_death = Some(("d".into(), [1; 3]));
+        b.folders = vec![folder(1, "Trips", None), folder(2, "Farms", None), folder(3, "Far", Some(2))];
+        b.next_id = 3;
+        b.add(point("Home", 1, None));
+        b.add(point("Home", 2, Some(1)));
+        b.target = b.add(point("Cows", 3, Some(3)));
+        b.last_death = Some(("d".into(), [2; 3]));
+        assert!(a.join(&b));
+        let names = |s: &Store| s.folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&a), ["Farms", "Trips", "Far"]);
+        assert_eq!(a.waypoints.iter().map(|w| w.blocks[0][0]).collect::<Vec<_>>(), [1, 2, 3]);
+        let cows = a.target().unwrap();
+        let far = a.folder(cows.folder.unwrap()).unwrap();
+        assert_eq!((&*cows.name, cows.sight, &*far.name, far.parent), ("Cows", Sight::Map, "Far", Some(1)));
+        assert_eq!(a.last_death, b.last_death);
+        // What was joined reads back, and joining it again changes nothing.
+        assert_eq!(Store::load(&a.save()), Some((a.clone(), 0)));
+        let before = a.clone();
+        assert!(a.join(&b) && a == before);
+        let mut full = Store::default();
+        (0..MAX_WAYPOINTS as i32).for_each(|i| { full.add(point("x", i, None)); });
+        let before = full.clone();
+        assert!(!full.join(&b) && full == before);
     }
 }
