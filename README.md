@@ -22,7 +22,7 @@ Waypoints made of blocks, and a map that remembers where you were, for [Horizon]
 - **Share**, in a waypoint's form, sends its name and coordinates to everyone in chat, after asking. Players with the mod get a button on the line; it opens the waypoint, and nothing is kept until they save it.
 - **M**: the world map. Drag to move, wheel to zoom, right click for a new waypoint, click a waypoint to edit it.
 - On the world map, the button at the top right shows another dimension you have a map or waypoints of. Between Overworld and Nether the view stays at the matching place (1:8), the violet arrow is where a portal from here would lead, and the second line at the top left converts the cursor's place.
-- The Nether is mapped in layers 16 blocks high, each when you are in it. The map follows your height; `-` and `+` show other layers, a click on the height follows you again. Black is solid rock.
+- The Nether is mapped in layers 16 blocks high, each when you are in it. The map follows your height; `-` and `+` show other layers, a click on the height follows you again. Black is solid rock. On servers this is off at first, because it also shows caves you have not been in; turn it on in the settings where the server allows it.
 - Caves: off at first, turn them on in the settings. Under the ground the map then shows and records the layer you are in, as in the Nether, and the surface again when you come out. `-` and `+` change between the surface and the layers.
 - **Picture** saves what the map shows as a PNG, a right click the whole map of that dimension and layer, without waypoints and players. It opens the folder; the files are in `pictures`. Maps of more than 32 million blocks get fewer details.
 - Corner map: off at first. Turn it on with the button on the world map; corner, size, zoom, shape, turning and names are in the settings.
@@ -40,7 +40,7 @@ Not included: online sharing, importing wWaypoints files.
 
 ## Known limits
 
-- The world map holds what the game had loaded near you, as it was then. A cave layer shows every cave in it that was loaded, also ones you have not been in.
+- The world map holds what the game had loaded near you, as it was then. A layer shows every cave in it that was loaded, also ones you have not been in.
 - The corner map is drawn by Horizon and shows loaded chunks only. Beside another minimap mod, put them in different corners.
 - There is room for 200 pictures or 64 MiB of them; remove old ones from `pictures` to make more.
 - The map stops growing at 3500 files or 900 MiB over all worlds, so waypoints can always be saved. Delete a world's folder in `map` to make room.
