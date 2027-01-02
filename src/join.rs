@@ -78,7 +78,7 @@ fn start(s: &mut Session, host: &dyn ClientHost, address: &str) -> Result<Joinin
     if address.is_empty() {
         return Err("link_unknown");
     }
-    let from = worlds::current().filter(|_| worlds::linked().is_none() && !s.locked).ok_or(FAILED)?;
+    let from = worlds::current().filter(|_| worlds::linked().is_none()).filter(|from| !from.locked && !s.locked).ok_or(FAILED)?;
     let mut to = worlds::resolve(host, &address).ok_or(FAILED)?;
     if to.address == from.address {
         return Err("link_same");

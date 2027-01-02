@@ -88,6 +88,8 @@ pub struct Behind {
     pub names: Vec<String>,
     /// Another address of the same server, whose files are used instead; empty for none.
     same: String,
+    /// Its file could not be read, so it must not be written over: it may hold a link.
+    pub locked: bool,
 }
 /// The address the player came by, and what it leads to.
 static BEHIND: Mutex<Option<(String, Behind)>> = Mutex::new(None);
@@ -162,7 +164,7 @@ impl Behind {
         }
     }
     fn write(&self, host: &dyn ClientHost) -> bool {
-        self.path().is_some_and(|path| host.data_files().write(&path, self.text().as_bytes()).is_ok())
+        !self.locked && self.path().is_some_and(|path| host.data_files().write(&path, self.text().as_bytes()).is_ok())
     }
 }
 /// Goes from address to address until one has files of its own.
@@ -196,9 +198,16 @@ pub fn addresses() -> Vec<String> {
 pub fn link(host: &dyn ClientHost, from: Behind, to: Behind) -> bool {
     let Ok(mut behind) = BEHIND.lock() else { return false };
     let from = Behind { same: to.address.clone(), ..from };
-    let kept = to.write(host) && from.write(host);
+    let Some(before) = Behind::read(host, &to.address) else { return false };
+    if !to.write(host) {
+        return false;
+    }
+    let kept = from.write(host);
     if kept {
         *behind = Some((from.address, to));
+    } else {
+        // Without the link, the other address stays in the world it was in.
+        before.write(host);
     }
     kept
 }
@@ -219,7 +228,7 @@ pub fn server_identity(host: &dyn ClientHost, address: &str) -> String {
     match &*behind {
         Some((by, known)) if by == address => known.identity(),
         _ => {
-            let fresh = || Behind { address: address.to_string(), ..Behind::default() };
+            let fresh = || Behind { address: address.to_string(), locked: true, ..Behind::default() };
             let found = resolve(host, address).unwrap_or_else(fresh);
             behind.insert((address.to_string(), found)).1.identity()
         }
